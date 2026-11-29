@@ -76,7 +76,7 @@ cache file it uses, the same file your SQL editor uses with the same settings. T
 
 ```text
 $ kafcacheql "$URL"
-KafCacheQL 0.4.0, connected to localhost:9092
+KafCacheQL 0.4.1, connected to localhost:9092
 Cache: ~/.kafcacheql/MkU3OEVBNTcwNTJENDM2Qk.db
 Type help for commands, quit to leave.
 kafcacheql> SHOW TABLES;
@@ -88,7 +88,7 @@ kafcacheql> quit
 ```
 
 The cache file is named after the cluster's ID unless `cache.path` sets it. With `offline=true`, the first
-line reads `KafCacheQL 0.4.0, offline (cache only)`. The banner never shows the
+line reads `KafCacheQL 0.4.1, offline (cache only)`. The banner never shows the
 URL or your settings, which can hold passwords.
 
 To see the version without starting a session or connecting, for a script or a bug report:
@@ -98,7 +98,7 @@ kafcacheql --version
 ```
 
 ```text
-KafCacheQL 0.4.0
+KafCacheQL 0.4.1
 ```
 
 Type `help` for the statements and keys. It repeats the banner first, so it also tells you the version,
@@ -106,7 +106,7 @@ where you're connected and which cache file the session uses:
 
 ```text
 kafcacheql> help
-KafCacheQL 0.4.0, connected to localhost:9092
+KafCacheQL 0.4.1, connected to localhost:9092
 Cache: ~/.kafcacheql/MkU3OEVBNTcwNTJENDM2Qk.db
 Type help for commands, quit to leave.
 
