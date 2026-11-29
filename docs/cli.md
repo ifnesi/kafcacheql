@@ -3,7 +3,7 @@
 The driver's JAR is also a command-line tool. It runs SQL against Kafka from a terminal or a script, using the
 same cache and settings as your SQL editor. It needs only Java 21 or newer.
 
-![Building the driver, starting the web-store demo, then kafcacheql running help, SHOW TABLES, DESCRIBE, mode line, SELECT and SYNC](imgs/kafcacheql-cli-demo.gif)
+![Building the driver, starting the web-store demo, then kafcacheql running help, SHOW TABLES, DESCRIBE, SHOW LAG, SYNC, mode line and SELECT](imgs/kafcacheql-cli-demo.gif)
 
 ```sh
 alias kafcacheql='java -jar ~/.kafcacheql/kafcacheql-jdbc.jar'
@@ -76,7 +76,7 @@ cache file it uses, the same file your SQL editor uses with the same settings. T
 
 ```text
 $ kafcacheql "$URL"
-KafCacheQL 0.3.0, connected to localhost:9092
+KafCacheQL 0.4.0, connected to localhost:9092
 Cache: ~/.kafcacheql/MkU3OEVBNTcwNTJENDM2Qk.db
 Type help for commands, quit to leave.
 kafcacheql> SHOW TABLES;
@@ -88,7 +88,7 @@ kafcacheql> quit
 ```
 
 The cache file is named after the cluster's ID unless `cache.path` sets it. With `offline=true`, the first
-line reads `KafCacheQL 0.3.0, offline (cache only)`. The banner never shows the
+line reads `KafCacheQL 0.4.0, offline (cache only)`. The banner never shows the
 URL or your settings, which can hold passwords.
 
 Type `help` for the statements and keys:
