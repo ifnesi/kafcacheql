@@ -17,6 +17,8 @@ ZEPPELIN = os.environ.get("ZEPPELIN_URL", "http://localhost:8090")
 GRAFANA = os.environ.get("GRAFANA_URL", "http://localhost:3000")
 JUPYTER = os.environ.get("JUPYTER_URL", "http://localhost:8888")
 CACHE = Path("/cache/store.db")
+LAG_TITLE = "How far the cache is behind Kafka"
+FRESHNESS_TOPICS = {"shop-orders", "shop-payments", "shop-delivery-events"}
 
 
 def http(url, data=None, method=None, headers=None):
@@ -43,12 +45,18 @@ def zeppelin_checks():
     note_id = next(n["id"] for n in api("/notebook") if n.get("path", n.get("name", "")).lstrip("/") == name)
     note = api("/notebook/" + note_id)
     assert {p["title"] for p in shipped["paragraphs"]} <= {p["title"] for p in note["paragraphs"]}
+    assert any(p["title"] == LAG_TITLE and p["text"].strip() == "%store\nSHOW LAG shop-*"
+               for p in note["paragraphs"]), "Zeppelin has the shipped SHOW LAG paragraph"
     for paragraph in note["paragraphs"]:
         result = api(f"/notebook/run/{note_id}/{paragraph['id']}", {})
         print(paragraph["title"], json.dumps(result), flush=True)
         if result["code"] != "SUCCESS" or not any(
                 m["type"] == "TABLE" and len(m["data"].strip().splitlines()) > 1 for m in result["msg"]):
             raise RuntimeError("Failed paragraph: " + paragraph["title"])
+        if paragraph["title"] == LAG_TITLE:
+            data = next(m["data"] for m in result["msg"] if m["type"] == "TABLE").strip().splitlines()
+            assert data[0].split("\t") == ["table_name", "partitions", "cached_up_to", "kafka_end", "lag", "newest_cached"], data[0]
+            assert FRESHNESS_TOPICS <= {row.split("\t")[0] for row in data[1:]}, data
         if paragraph["title"] in ("Masked customer join", "Transformed customer notes"):
             for message in result["msg"]:
                 if message["type"] == "TABLE":
@@ -95,7 +103,7 @@ def grafana_checks():
     status, dashboard = http(GRAFANA + "/api/dashboards/uid/web-store")
     assert status == 200 and dashboard["dashboard"]["title"] == "Web store", (status, dashboard)
     panels = dashboard["dashboard"]["panels"]
-    assert 3 <= len(panels) <= 4
+    assert len(panels) == 4 and any(p["title"] == "Cache freshness" for p in panels), "freshness panel is provisioned"
     now = int(time.time() * 1000)
 
     def query(targets):
@@ -104,6 +112,7 @@ def grafana_checks():
             "queries": [dict(target, intervalMs=60_000, maxDataPoints=1000) for target in targets]})
 
     for panel in panels:
+        freshness_topics = set()
         status, result = query(panel["targets"])
         assert status == 200, (panel["title"], status, result)
         for target in panel["targets"]:
@@ -111,7 +120,16 @@ def grafana_checks():
             assert not answer.get("error"), answer
             count = sum(len(frame["data"]["values"][0]) for frame in answer["frames"] if frame["data"]["values"])
             assert count > 0, (panel["title"], answer)
+            if panel["title"] == "Cache freshness":
+                for frame in answer["frames"]:
+                    for field, values in zip(frame["schema"]["fields"], frame["data"]["values"], strict=True):
+                        assert field["name"] in FRESHNESS_TOPICS, field
+                        assert values and all(isinstance(value, (int, float)) and value >= 0 for value in values), values
+                        freshness_topics.add(field["name"])
+                        print("Grafana", field["name"], "freshness:", values, "seconds", flush=True)
             print("Grafana", panel["title"], count, "rows", flush=True)
+        if panel["title"] == "Cache freshness":
+            assert freshness_topics == FRESHNESS_TOPICS, freshness_topics
 
     status, denied = query([{
         "refId": "write", "datasource": {"uid": "store-cache", "type": "frser-sqlite-datasource"},
@@ -158,6 +176,11 @@ subprocess.run({command!r}, check=True)"""
         charts = sum("image/png" in output.get("data", {}) for output in outputs)
         assert charts >= 2, "orders and revenue charts rendered"
         assert any("Write refused:" in "".join(output.get("text", [])) for output in outputs), "notebook refused its write"
+        freshness = next((cell for cell in cells if cell.get("id") == "store-freshness"), None)
+        assert freshness is not None, "notebook includes cache freshness"
+        rendered = "\n".join("".join(output.get("data", {}).get("text/plain", [])) for output in freshness["outputs"])
+        assert "age_seconds" in rendered and all(topic in rendered for topic in FRESHNESS_TOPICS), "freshness DataFrame contains all three topics"
+        print("Jupyter freshness:\n" + rendered, flush=True)
         print("Jupyter nbconvert:", len(cells), "code cells executed,", charts, "charts; write refused", flush=True)
     finally:
         status, result = http(kernel_url, method="DELETE")

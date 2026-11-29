@@ -176,6 +176,26 @@
         "title": true,
         "colWidth": 12
       }
+    },
+    {
+      "title": "How far the cache is behind Kafka",
+      "text": "%store\nSHOW LAG shop-*",
+      "config": {
+        "title": true,
+        "colWidth": 12,
+        "results": [
+          {
+            "graph": {
+              "mode": "table",
+              "height": 300,
+              "optionOpen": false,
+              "keys": [],
+              "values": [],
+              "groups": []
+            }
+          }
+        ]
+      }
     }
   ],
   "notePath": "/KafCacheQL web store",

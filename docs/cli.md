@@ -91,10 +91,25 @@ The cache file is named after the cluster's ID unless `cache.path` sets it. With
 line reads `KafCacheQL 0.4.0, offline (cache only)`. The banner never shows the
 URL or your settings, which can hold passwords.
 
-Type `help` for the statements and keys:
+To see the version without starting a session or connecting, for a script or a bug report:
+
+```sh
+kafcacheql --version
+```
+
+```text
+KafCacheQL 0.4.0
+```
+
+Type `help` for the statements and keys. It repeats the banner first, so it also tells you the version,
+where you're connected and which cache file the session uses:
 
 ```text
 kafcacheql> help
+KafCacheQL 0.4.0, connected to localhost:9092
+Cache: ~/.kafcacheql/MkU3OEVBNTcwNTJENDM2Qk.db
+Type help for commands, quit to leave.
+
 Statements end with ';' at the end of a line. Quote names that contain '-' or '.'.
 
   SELECT ... ;                   Query topics as tables; fetches what the query needs first

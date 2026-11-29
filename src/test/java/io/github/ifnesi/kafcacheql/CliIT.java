@@ -23,6 +23,8 @@ import org.junit.jupiter.api.io.TempDir;
 class CliIT {
     @TempDir Path dir;
     private static final ObjectMapper JSON = new ObjectMapper();
+    private static final String USAGE = "Usage: java -jar kafcacheql-jdbc.jar [--mode table|line|json] <jdbc-url> [statement ...]\n"
+            + "       java -jar kafcacheql-jdbc.jar --version\n";
     @BeforeAll static void stack() { TestStack.requireUp(); }
 
     private String topic() {
@@ -70,6 +72,25 @@ class CliIT {
     }
     private static String java() { return System.getProperty("test.cli.java", Path.of(System.getProperty("java.home"), "bin", "java").toString()); }
     private static String jar() { return Path.of(System.getProperty("shadedJar")).toAbsolutePath().toString(); }
+
+    /** §14.1: --version needs neither a URL nor a connection, and takes no other arguments. */
+    @Test void versionNeedsNoConnectionAndTakesNoOtherArguments() throws Exception {
+        var version = run("", "--version");
+        assertEquals(0, version.status(), version.messages());
+        assertEquals("KafCacheQL " + System.getProperty("projectVersion") + "\n", version.out());
+        assertEquals("", version.messages());
+        try (var broker = new java.net.ServerSocket(0, 1, java.net.InetAddress.getLoopbackAddress())) {
+            String url = "jdbc:kafcacheql://localhost:" + broker.getLocalPort();
+            for (var args : List.of(List.of("--version", url), List.of(url, "--version"),
+                    List.of("--mode", "json", "--version"), List.of("--version", "--version"))) {
+                var invalid = run("", args.toArray(String[]::new));
+                assertEquals(1, invalid.status()); assertEquals("", invalid.out());
+                assertEquals("ERROR: --version takes no other arguments.\n" + USAGE, invalid.messages());
+            }
+            broker.setSoTimeout(100);
+            assertThrows(java.net.SocketTimeoutException.class, broker::accept, "no connection was attempted");
+        }
+    }
 
     /** §14.1: each argument is one statement; aligned header/NULL, JSON numbers and nested JSON. */
     @Test void argumentsAndTableAndJsonOutput() throws Exception {
@@ -215,7 +236,7 @@ class CliIT {
         }
         String url = url(topic);
         String query = "SELECT _offset, _value ->> '$.text' AS \"漢字\", NULL AS café FROM \"" + topic + "\" ORDER BY _offset";
-        String usage = "Usage: java -jar kafcacheql-jdbc.jar [--mode table|line|json] <jdbc-url> [statement ...]\n";
+        String usage = USAGE;
         String invalidMode = "ERROR: Mode must be table, line or json.\n" + usage;
         assertAll(
                 () -> {

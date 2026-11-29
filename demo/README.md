@@ -120,15 +120,15 @@ Compose compiles the demo class in a Java 21 JDK container, starts the producer,
 container, Grafana and Jupyter, and installs the connection, the Zeppelin note, the Grafana dashboard and the
 Jupyter notebook. No separate host compiler step is needed for the class.
 
-Open <http://localhost:8090> and select the **KafCacheQL web store** note. Run its seven paragraphs: three
-charts (orders per minute, revenue by product, late versus on-time deliveries), a three-topic join, and the
-current stock of a product, a masked customer join and transformed customer notes. Rerun a paragraph to see
-newer records.
+Open <http://localhost:8090> and select the **KafCacheQL web store** note. Run its eight paragraphs: three
+charts (orders per minute, revenue by product, late versus on-time deliveries), a three-topic join, the
+current stock of a product, a masked customer join, transformed customer notes, and how far the cache is
+behind Kafka (`SHOW LAG`). Rerun a paragraph to see newer records.
 
 Grafana is at <http://localhost:3000>, with the **Web store** dashboard and no login, and Jupyter at
 <http://localhost:8888>, with the **web-store** notebook. See [Grafana and Jupyter](#grafana-and-jupyter).
 
-To check that all seven Zeppelin paragraphs, every Grafana panel and the notebook run, without opening a
+To check that all eight Zeppelin paragraphs, every Grafana panel and the notebook run, without opening a
 browser:
 
 ```sh
@@ -215,7 +215,9 @@ five-topic join above, and `quit` to leave.
 ## Grafana and Jupyter
 
 Both read the cache file the driver writes, read-only, and never contact Kafka: **they show only what is
-already cached.** The `sync` container runs `SYNC shop-*` and then waits a minute, and Grafana refreshes every
+already cached.** That is also why they show cache *freshness*, the age of the newest cached record, rather
+than Kafka lag: lag needs Kafka's current end offsets. Zeppelin, going through the driver, runs the real
+`SHOW LAG`. The `sync` container runs `SYNC shop-*` and then waits a minute, and Grafana refreshes every
 minute on its own schedule, so a new order usually shows up within one to two minutes; if a `SYNC` fails,
 until the next one succeeds. Zeppelin is different: it goes through the driver, so each of its queries fetches
 whatever it's missing.
@@ -226,11 +228,12 @@ Jupyter, though, anyone who can run notebook code could open their own connectio
 notebook users as trusted with the cache, as you would anyone with access to the machine.
 
 - **Grafana** (<http://localhost:3000>): the **Web store** dashboard charts orders per minute, revenue and
-  deliveries from the cached topics through Grafana's SQLite data source. It refreshes on its own.
+  deliveries from the cached topics through Grafana's SQLite data source, plus a **Cache freshness** panel:
+  how old the newest cached order, payment and delivery event are. It refreshes on its own.
 - **Jupyter** (<http://localhost:8888>): the **web-store** notebook loads topics into pandas DataFrames and
   charts them: orders per minute, revenue by product category, late versus on-time deliveries, and a join of
-  customer profiles on their masked email, which groups and joins without ever showing the real address.
-  Rerun its cells for newer data.
+  customer profiles on their masked email, which groups and joins without ever showing the real address. It
+  ends with the same cache freshness as Grafana. Rerun its cells for newer data.
 
 The dashboard after about ten minutes of producing:
 

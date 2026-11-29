@@ -320,13 +320,38 @@
         </configuration>
       </plugin>
 
+      <!-- Clear native libraries and locks left by killed test JVMs before either test phase. -->
+      <plugin>
+        <groupId>org.apache.maven.plugins</groupId>
+        <artifactId>maven-antrun-plugin</artifactId>
+        <version>3.2.0</version>
+        <executions>
+          <execution>
+            <id>unit-test-tmp</id>
+            <phase>process-test-classes</phase>
+            <goals><goal>run</goal></goals>
+          </execution>
+          <execution>
+            <id>integration-test-tmp</id>
+            <phase>pre-integration-test</phase>
+            <goals><goal>run</goal></goals>
+          </execution>
+        </executions>
+        <configuration>
+          <target>
+            <delete dir="${project.build.directory}/test-tmp"/>
+            <mkdir dir="${project.build.directory}/test-tmp"/>
+          </target>
+        </configuration>
+      </plugin>
+
       <!-- Unit tests: *Test. Integration tests (*IT) are failsafe's, even when named Test*IT. -->
       <plugin>
         <groupId>org.apache.maven.plugins</groupId>
         <artifactId>maven-surefire-plugin</artifactId>
         <configuration>
           <!-- Keep native extractions from killed test JVMs off RAM-backed /tmp. -->
-          <argLine>-Xmx${test.heap} -Djava.io.tmpdir="${project.build.directory}"</argLine>
+          <argLine>-Xmx${test.heap} -Djava.io.tmpdir="${project.build.directory}/test-tmp"</argLine>
           <systemPropertyVariables>
             <projectVersion>${project.version}</projectVersion>
           </systemPropertyVariables>
@@ -381,7 +406,7 @@
                relocated Kafka types the tests weren't compiled against. ShadedJarIT, DriverManagerIT and
                ShadedLoginIT load the shaded JAR themselves. -->
           <classesDirectory>${project.build.outputDirectory}</classesDirectory>
-          <argLine>-Xmx${test.heap} -Djava.io.tmpdir="${project.build.directory}"</argLine>
+          <argLine>-Xmx${test.heap} -Djava.io.tmpdir="${project.build.directory}/test-tmp"</argLine>
           <systemPropertyVariables>
             <projectVersion>${project.version}</projectVersion>
             <shadedJar>${project.build.directory}/${project.build.finalName}.jar</shadedJar>

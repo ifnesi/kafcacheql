@@ -887,9 +887,10 @@ final class Jdbc {
         final ResultSetMetaData metadata;
         final long maxRows;
         boolean closed;
-        int row;
+        int row, fetchSize;
         ResultHandler(StatementHandler owner, QueryPipeline.Cursor cursor, Execution execution) throws SQLException {
             this.owner = owner; this.cursor = cursor; this.execution = execution; maxRows = owner.maxRows;
+            fetchSize = owner.fetchSize;
             var source = cursor.rows().getMetaData();
             var copy = new RowSetMetaDataImpl();
             var classes = new HashMap<Integer, String>();
@@ -921,6 +922,8 @@ final class Jdbc {
                     case "getType" -> ResultSet.TYPE_FORWARD_ONLY;
                     case "getConcurrency" -> ResultSet.CONCUR_READ_ONLY;
                     case "getHoldability" -> ResultSet.CLOSE_CURSORS_AT_COMMIT;
+                    case "getCursorName" -> null;
+                    case "rowUpdated", "rowInserted", "rowDeleted" -> false;
                     case "next" -> {
                         if (cursor.ended()) yield false;
                         try {
@@ -940,14 +943,33 @@ final class Jdbc {
                         try {
                             execution.check();
                             Object value;
-                            if (TYPED_GETTERS.contains(name)) {
+                            // Detached rows are already in memory; CachedRowSet's fetch-size constraints don't apply.
+                            if (cursor.rows() instanceof CachedRowSet && name.equals("setFetchSize")) {
+                                fetchSize = nonnegative((int) args[0], name); value = null;
+                            } else if (cursor.rows() instanceof CachedRowSet && name.equals("getFetchSize")) {
+                                value = fetchSize;
+                            } else if (TYPED_GETTERS.contains(name)) {
                                 int column = column(args[0]);
                                 var type = cursor.types().get(column);
                                 value = type == null ? call(method, cursor.rows(), args) : typedGetter(method, args, column, type);
                             } else value = call(method, cursor.rows(), args);
                             execution.check();
                             yield value;
-                        } catch (SQLException e) { e = execution.failure(e); fail(e); throw e; }
+                        } catch (SQLException e) {
+                            if (e instanceof SQLFeatureNotSupportedException) {
+                                var refusal = unsupported(name); refusal.initCause(e); e = refusal;
+                            }
+                            e = execution.failure(e);
+                            // Column reads can lose their snapshot; status and hint probes cannot.
+                            boolean readsData = name.equals("wasNull") || name.startsWith("get") && args.length > 0;
+                            if (readsData && !(e instanceof SQLFeatureNotSupportedException)) fail(e);
+                            else {
+                                // An unsupported probe must not hide a concurrent cancellation or deadline.
+                                try { execution.check(); }
+                                catch (SQLException stopped) { stopped.addSuppressed(e); fail(stopped); throw stopped; }
+                            }
+                            throw e;
+                        }
                     }
                 };
             } finally { owner.use.unlock(); }

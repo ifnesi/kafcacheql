@@ -1,6 +1,7 @@
 package io.github.ifnesi.kafcacheql.cli;
 
 import io.github.ifnesi.kafcacheql.cli.Results.Mode;
+import io.github.ifnesi.kafcacheql.driver.KafCacheQLDriver;
 import java.io.BufferedReader;
 import java.io.IOException;
 import java.io.InputStreamReader;
@@ -24,7 +25,8 @@ import org.slf4j.helpers.NOP_FallbackServiceProvider;
 
 /** A plain JDBC client. Loading the driver as a library never loads this entry point. */
 public final class Main {
-    private static final String USAGE = "Usage: java -jar kafcacheql-jdbc.jar [--mode table|line|json] <jdbc-url> [statement ...]";
+    private static final String USAGE = "Usage: java -jar kafcacheql-jdbc.jar [--mode table|line|json] <jdbc-url> [statement ...]\n"
+            + "       java -jar kafcacheql-jdbc.jar --version";
     private static final Pattern MODE_COMMAND = Pattern.compile("(?i)mode(?:\\s+([^;]*?))?;?");
     private static final String HELP = """
             Statements end with ';' at the end of a line. Quote names that contain '-' or '.'.
@@ -75,6 +77,11 @@ public final class Main {
     }
 
     private static int run(String[] args) {
+        if (java.util.Arrays.asList(args).contains("--version")) {
+            if (args.length != 1) return usageError("--version takes no other arguments.");
+            System.out.println("KafCacheQL " + KafCacheQLDriver.VERSION);
+            return 0;
+        }
         int url = 0;
         Mode mode = Mode.TABLE;
         if (args.length > 0 && args[0].equals("--mode")) {
@@ -161,8 +168,7 @@ public final class Main {
         return provider.isSystemStream(SystemStream.Input) && provider.isSystemStream(SystemStream.Output);
     }
 
-    private void interactive(Connection connection) throws IOException, SQLException {
-        session = true;
+    private static void banner(Connection connection) throws SQLException {
         var info = connection.getClientInfo();
         String connected = Boolean.parseBoolean(info.getProperty("offline")) ? "offline (cache only)"
                 : "connected to " + info.getProperty("bootstrap.servers");
@@ -171,6 +177,11 @@ public final class Main {
         System.out.println("KafCacheQL " + connection.getMetaData().getDriverVersion() + ", " + connected);
         System.out.println("Cache: " + shown);
         System.out.println("Type help for commands, quit to leave.");
+    }
+
+    private void interactive(Connection connection) throws IOException, SQLException {
+        session = true;
+        banner(connection);
         var sql = new StringBuilder();
         try (var completions = new Completions(connection, sql::toString);
              Terminal terminal = TerminalBuilder.builder().system(true).provider("jni").dumb(false).build()) {
@@ -194,6 +205,8 @@ public final class Main {
                     String line = reader.readLine(sql.isEmpty() ? "kafcacheql> " : "       ...> ");
                     if (sql.isEmpty() && line.strip().matches("(?i)(quit|exit);?")) return;
                     if (sql.isEmpty() && line.strip().matches("(?i)help;?")) {
+                        banner(connection);
+                        System.out.println();
                         System.out.print(HELP);
                         continue;
                     }

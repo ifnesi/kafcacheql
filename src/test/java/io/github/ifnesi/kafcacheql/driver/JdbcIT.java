@@ -623,6 +623,26 @@ class JdbcIT {
             calls.clear();
             try (var r = s.executeQuery("SHOW TABLES")) { while (r.next()) assertNotNull(r.getObject("mode")); }
             assertEquals(List.of("listTopics"), calls, "all cached: no description/config lookup");
+            // §12.3: maxRows also limits cache statements; a detached result's fetch size is only a hint.
+            // Replay DBeaver's execute/getResultSet/setFetchSize sequence for every row-returning command.
+            assertAll(Map.of("SHOW TABLES", 2, "SHOW LAG", 2,
+                    "DESCRIBE " + StorageDdl.quote(cached), 11,
+                    "SYNC " + cached + ", " + uncached, 2).entrySet().stream().map(command ->
+                    (org.junit.jupiter.api.function.Executable) () -> {
+                        for (int limit : List.of(200, 1)) {
+                            s.setMaxRows(limit);
+                            s.setFetchSize(37);
+                            assertTrue(s.execute(command.getKey()), command.getKey());
+                            try (var r = s.getResultSet()) {
+                                assertEquals(37, r.getFetchSize());
+                                r.setFetchSize(200);
+                                assertEquals(200, r.getFetchSize());
+                                int count = 0;
+                                while (r.next()) { assertNotNull(r.getObject(1)); count++; }
+                                assertEquals(Math.min(limit, command.getValue()), count, command.getKey());
+                            }
+                        }
+                    }));
             s.setMaxRows(1);
             try (var r = s.executeQuery("SHOW TABLES")) { assertTrue(r.next()); assertFalse(r.next(), "maxRows also applies to cache statement results"); }
             s.setMaxRows(0);
@@ -654,6 +674,85 @@ class JdbcIT {
             assertShowPatterns(s, cached, uncached, filtered, true);
             try (var r = s.executeQuery("DESCRIBE " + StorageDdl.quote(cached))) { assertTrue(r.next()); }
             assertJdbcThrows(SQLException.class, () -> s.executeQuery("DESCRIBE " + StorageDdl.quote(uncached)));
+        }
+    }
+
+    /** PLAN §12.3: results are forward-only and read-only. Optional tool probes cannot end their
+     * read transaction; actual read failures, cancellation and deadlines still end it (§10.1).
+     */
+    @Test void optionalResultProbesLeaveCacheStatementsAndSelectReadable() throws Exception {
+        String topic = topic("delete"), table = StorageDdl.quote(topic);
+        send(topic, 1, null); send(topic, 2, null);
+        var p = settings(); p.setProperty("topics.include", topic);
+        record Probe(String name, org.junit.jupiter.api.function.ThrowingConsumer<ResultSet> call) {}
+        var probes = List.of(
+                new Probe("getCursorName", r -> assertNull(r.getCursorName())),
+                new Probe("rowUpdated", r -> assertFalse(r.rowUpdated())),
+                new Probe("rowInserted", r -> assertFalse(r.rowInserted())),
+                new Probe("rowDeleted", r -> assertFalse(r.rowDeleted())),
+                new Probe("isLast", ResultSet::isLast), new Probe("isFirst", ResultSet::isFirst),
+                new Probe("isWrapperFor", r -> assertTrue(r.isWrapperFor(ResultSet.class))),
+                new Probe("isWrapperFor other", r -> assertFalse(r.isWrapperFor(javax.sql.rowset.CachedRowSet.class))),
+                new Probe("unwrap", r -> assertSame(r, r.unwrap(ResultSet.class))),
+                new Probe("unwrap other", r -> r.unwrap(javax.sql.rowset.CachedRowSet.class)),
+                new Probe("getFetchDirection", ResultSet::getFetchDirection),
+                new Probe("setFetchDirection", r -> r.setFetchDirection(ResultSet.FETCH_FORWARD)),
+                new Probe("setFetchDirection reverse", r -> r.setFetchDirection(ResultSet.FETCH_REVERSE)),
+                new Probe("getFetchSize", ResultSet::getFetchSize),
+                new Probe("setFetchSize", r -> { r.setFetchSize(200); assertEquals(200, r.getFetchSize()); }),
+                new Probe("getHoldability", r -> assertEquals(ResultSet.CLOSE_CURSORS_AT_COMMIT, r.getHoldability())),
+                new Probe("getType", r -> assertEquals(ResultSet.TYPE_FORWARD_ONLY, r.getType())),
+                new Probe("getConcurrency", r -> assertEquals(ResultSet.CONCUR_READ_ONLY, r.getConcurrency())),
+                new Probe("getWarnings", ResultSet::getWarnings), new Probe("clearWarnings", ResultSet::clearWarnings),
+                new Probe("getStatement", r -> assertNotNull(r.getStatement())),
+                new Probe("getMetaData", r -> assertTrue(r.getMetaData().getColumnCount() > 0)));
+        try (var c = DriverManager.getConnection(URL, p); var seed = c.createStatement()) {
+            try (var rows = seed.executeQuery("SELECT n FROM " + table)) { assertEquals(List.of(1, 2), values(rows)); }
+            var refused = new TreeMap<String, Set<String>>();
+            assertAll(Map.of("SHOW TABLES", 1, "SHOW LAG", 1, "DESCRIBE " + table, 11,
+                    "SYNC " + topic, 1, "SELECT n FROM " + table, 2).entrySet().stream().flatMap(command ->
+                    probes.stream().map(probe -> (org.junit.jupiter.api.function.Executable) () -> {
+                        try (var statement = c.createStatement(); var rows = statement.executeQuery(command.getKey())) {
+                            try { probe.call().accept(rows); }
+                            catch (SQLException optional) {
+                                io.github.ifnesi.kafcacheql.testkit.SqlErrors.assertReadable(optional.getMessage());
+                                refused.computeIfAbsent(command.getKey(), ignored -> new TreeSet<>()).add(probe.name());
+                                System.out.println(command.getKey() + " / " + probe.name() + ": " + optional.getMessage());
+                            }
+                            int count = 0;
+                            while (rows.next()) { assertNotNull(rows.getObject(1)); count++; }
+                            assertEquals(command.getValue(), count, command.getKey() + " after " + probe.name());
+                        }
+                    })));
+            for (var entry : refused.entrySet()) {
+                assertTrue(Collections.disjoint(entry.getValue(), Set.of("getCursorName", "rowUpdated", "rowInserted", "rowDeleted")), entry.toString());
+            }
+            String sql = "SELECT n FROM " + table + " ORDER BY _offset";
+            try (var statement = c.createStatement(); var rows = statement.executeQuery(sql)) {
+                assertTrue(rows.next());
+                var unsupported = assertJdbcThrows(SQLFeatureNotSupportedException.class, () -> rows.getNClob(1));
+                assertEquals("KafCacheQL does not support getNClob.", unsupported.getMessage());
+                assertNotNull(unsupported.getCause());
+                assertFalse(rows.isClosed(), "an unsupported getter is not a failed data read");
+                assertEquals(List.of(2), values(rows));
+            }
+            for (String failure : List.of("getter", "cancel", "deadline")) {
+                try (var statement = c.createStatement()) {
+                    if (failure.equals("deadline")) statement.setQueryTimeout(1);
+                    try (var rows = statement.executeQuery(sql)) {
+                        assertTrue(rows.next());
+                        if (failure.equals("getter")) {
+                            assertJdbcThrows(SQLException.class, () -> rows.getInt("no_such_column"));
+                        } else {
+                            if (failure.equals("cancel")) statement.cancel();
+                            else Thread.sleep(1100);
+                            var error = assertJdbcThrows(SQLException.class, rows::isLast);
+                            assertEquals(failure.equals("cancel") ? "57014" : "HYT00", error.getSQLState());
+                        }
+                        assertTrue(rows.isClosed(), failure + " must end the read transaction");
+                    }
+                }
+            }
         }
     }
 

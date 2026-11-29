@@ -155,6 +155,95 @@
           "fields": ""
         }
       }
+    },
+    {
+      "id": 4,
+      "title": "Cache freshness",
+      "type": "stat",
+      "datasource": {
+        "type": "frser-sqlite-datasource",
+        "uid": "store-cache"
+      },
+      "gridPos": {
+        "h": 5,
+        "w": 24,
+        "x": 0,
+        "y": 18
+      },
+      "description": "Age in seconds of the newest cached record, kept current by the sync container. This is cache freshness, not Kafka lag: Grafana reads the cached views and never contacts Kafka.",
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "frser-sqlite-datasource",
+            "uid": "store-cache"
+          },
+          "rawQueryText": "SELECT unixepoch('now') - max(_timestamp) / 1000 AS \"shop-orders\"\nFROM \"shop-orders\"",
+          "queryText": "SELECT unixepoch('now') - max(_timestamp) / 1000 AS \"shop-orders\"\nFROM \"shop-orders\"",
+          "timeColumns": [],
+          "queryType": "table"
+        },
+        {
+          "refId": "B",
+          "datasource": {
+            "type": "frser-sqlite-datasource",
+            "uid": "store-cache"
+          },
+          "rawQueryText": "SELECT unixepoch('now') - max(_timestamp) / 1000 AS \"shop-payments\"\nFROM \"shop-payments\"",
+          "queryText": "SELECT unixepoch('now') - max(_timestamp) / 1000 AS \"shop-payments\"\nFROM \"shop-payments\"",
+          "timeColumns": [],
+          "queryType": "table"
+        },
+        {
+          "refId": "C",
+          "datasource": {
+            "type": "frser-sqlite-datasource",
+            "uid": "store-cache"
+          },
+          "rawQueryText": "SELECT unixepoch('now') - max(_timestamp) / 1000 AS \"shop-delivery-events\"\nFROM \"shop-delivery-events\"",
+          "queryText": "SELECT unixepoch('now') - max(_timestamp) / 1000 AS \"shop-delivery-events\"\nFROM \"shop-delivery-events\"",
+          "timeColumns": [],
+          "queryType": "table"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "min": 0,
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "orange",
+                "value": 150
+              },
+              {
+                "color": "red",
+                "value": 300
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "colorMode": "value",
+        "graphMode": "none",
+        "justifyMode": "auto",
+        "orientation": "auto",
+        "textMode": "auto",
+        "reduceOptions": {
+          "values": false,
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": ""
+        }
+      }
     }
   ]
 }

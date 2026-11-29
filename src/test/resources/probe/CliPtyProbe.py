@@ -31,7 +31,8 @@ class Session:
             greeting = self.read('kafcacheql> ')
             shown = '~' + cache[len(os.path.expanduser('~')):] if cache.startswith(os.path.expanduser('~') + os.sep) else cache
             connection = 'offline (cache only)' if offline else 'connected to ' + brokers
-            assert greeting == f'KafCacheQL {version}, {connection}\nCache: {shown}\nType help for commands, quit to leave.\n', greeting
+            self.banner = f'KafCacheQL {version}, {connection}\nCache: {shown}\nType help for commands, quit to leave.\n'
+            assert greeting == self.banner, greeting
         except BaseException:
             self.close()
             raise
@@ -326,7 +327,7 @@ Docs: https://github.com/ifnesi/kafcacheql/blob/main/docs/cli.md
     for help_command in ['help', 'help;']:
         s.send(help_command + '\n')
         output = s.read('kafcacheql> ')
-        assert output == help_command + '\n' + help_text, output
+        assert output == help_command + '\n' + s.banner + '\n' + help_text, output
     # Every rejected input gets the driver's exact message; only unknown statements add session help.
     with open(bad_inputs_file) as inputs:
         bad_inputs = json.load(inputs)
