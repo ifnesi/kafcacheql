@@ -232,6 +232,14 @@ notebook users as trusted with the cache, as you would anyone with access to the
   customer profiles on their masked email, which groups and joins without ever showing the real address.
   Rerun its cells for newer data.
 
+The dashboard after about ten minutes of producing:
+
+![Grafana's Web store dashboard: orders per minute, revenue by product, late versus on-time deliveries](../docs/imgs/grafana-dashboard.png)
+
+And the notebook's revenue by product category, from a join of two topics in pandas:
+
+![The Jupyter notebook joining shop-order-items and shop-products, with a bar chart of revenue by product category](../docs/imgs/jupyter-notebook.png)
+
 Outside the demo, the same pattern needs only a cron job running `SYNC` and a program that opens the cache
 read-only. See [reading the cache from other
 programs](../docs/configuration.md#reading-the-cache-from-other-programs) and [keeping a cache

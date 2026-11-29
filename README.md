@@ -1,6 +1,6 @@
 # KafCacheQL
 
-[![release](https://img.shields.io/github/v/release/ifnesi/kafcacheql)][latest-release]
+[![release](https://img.shields.io/github/v/release/ifnesi/kafcacheql?sort=semver)][latest-release]
 [![Java](https://img.shields.io/badge/Java-21%2B-blue)](pom.xml)
 [![Kafka](https://img.shields.io/badge/Kafka-3.1%2B-blue)](https://kafka.apache.org/)
 [![licence](https://img.shields.io/github/license/ifnesi/kafcacheql)](LICENSE)
