@@ -4,7 +4,7 @@
 [![Java](https://img.shields.io/badge/Java-21%2B-blue)](pom.xml)
 [![Kafka](https://img.shields.io/badge/Kafka-3.1%2B-blue)](https://kafka.apache.org/)
 [![licence](https://img.shields.io/github/license/ifnesi/kafcacheql)](LICENSE)
-[![JAR](https://img.shields.io/badge/JAR-kafcacheql--jdbc--0.2.0.jar-blue)][driver-jar]
+[![JAR](https://img.shields.io/badge/JAR-kafcacheql--jdbc--0.3.0.jar-blue)][driver-jar]
 
 **Explore Kafka with SQL, in the database tool you already use.**
 
@@ -128,13 +128,13 @@ Wait for Kafka on `localhost:9092` and Schema Registry on <http://localhost:8081
 ### 2. Download the driver
 
 The driver is one self-contained JAR, with native libraries for Linux, macOS and Windows on x86-64 and ARM64.
-Download version 0.2.0, `kafcacheql-jdbc-0.2.0.jar`, from the [v0.2.0
-release](https://github.com/ifnesi/kafcacheql/releases/tag/v0.2.0), and save it where your tool can load it:
+Download version 0.3.0, `kafcacheql-jdbc-0.3.0.jar`, from the [v0.3.0
+release](https://github.com/ifnesi/kafcacheql/releases/tag/v0.3.0), and save it where your tool can load it:
 
 ```sh
 mkdir -p ~/.kafcacheql
 curl -fL -o ~/.kafcacheql/kafcacheql-jdbc.jar \
-  https://github.com/ifnesi/kafcacheql/releases/download/v0.2.0/kafcacheql-jdbc-0.2.0.jar
+  https://github.com/ifnesi/kafcacheql/releases/download/v0.3.0/kafcacheql-jdbc-0.3.0.jar
 ```
 
 To check the download, compare its SHA-256 hash with the one published with the release; the two must match
@@ -142,7 +142,7 @@ To check the download, compare its SHA-256 hash with the one published with the 
 
 ```sh
 sha256sum ~/.kafcacheql/kafcacheql-jdbc.jar
-curl -fsSL https://github.com/ifnesi/kafcacheql/releases/download/v0.2.0/kafcacheql-jdbc-0.2.0.jar.sha256
+curl -fsSL https://github.com/ifnesi/kafcacheql/releases/download/v0.3.0/kafcacheql-jdbc-0.3.0.jar.sha256
 ```
 
 Saving it without the version keeps your tool's settings the same when you upgrade. Upgrading from 0.1.0?
@@ -244,4 +244,4 @@ minutes. Findings already reviewed, and why each one doesn't apply or is accepte
 [Apache License 2.0](LICENSE)
 
 [latest-release]: https://github.com/ifnesi/kafcacheql/releases/latest
-[driver-jar]: https://github.com/ifnesi/kafcacheql/releases/download/v0.2.0/kafcacheql-jdbc-0.2.0.jar
+[driver-jar]: https://github.com/ifnesi/kafcacheql/releases/download/v0.3.0/kafcacheql-jdbc-0.3.0.jar
