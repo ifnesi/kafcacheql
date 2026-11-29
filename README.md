@@ -55,7 +55,8 @@ cache fails instead of returning an incomplete answer.
 
 No separate query service is needed. Schema Registry is used for records that name a schema. KafCacheQL never
 produces records or commits consumer offsets to Kafka. Besides SELECT, it accepts only a few [cache
-statements](docs/sql.md#cache-statements) that list, describe, sync or drop topics in the local cache. The
+statements](docs/sql.md#cache-statements) that list, describe, sync or drop topics in the local cache, or show
+how far it is behind Kafka. The
 cache is an unencrypted local copy; see [cache security](docs/configuration.md#cache-security). Optional
 [record transforms](docs/transforms.md) drop or mask private fields before they reach that copy.
 

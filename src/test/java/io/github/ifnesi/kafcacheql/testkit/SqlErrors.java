@@ -43,6 +43,8 @@ public final class SqlErrors {
                 new BadInput("SHOW TABLES orders,", "SHOW TABLES expects topic names or patterns separated by commas, such as SHOW TABLES orders, shop-*."),
                 new BadInput("SHOW TABLES \"orders\" \"customers\"", "SHOW TABLES expects topic names or patterns separated by commas, such as SHOW TABLES orders, shop-*."),
                 new BadInput("SHOW TABLES ,", "SHOW TABLES expects topic names or patterns separated by commas, such as SHOW TABLES orders, shop-*."),
+                new BadInput("SHOW LAG ,", "SHOW LAG expects topic names or patterns separated by commas, such as SHOW LAG orders, shop-*, optionally followed by BY PARTITION."),
+                new BadInput("SHOW LAG orders BY", "SHOW LAG expects topic names or patterns separated by commas, such as SHOW LAG orders, shop-*, optionally followed by BY PARTITION."),
                 new BadInput("SELECT nosuchcol", "no such column: nosuchcol.", null),
                 new BadInput("SELECT 1; SELECT 2", "Only one statement at a time is supported."));
     }
@@ -68,7 +70,7 @@ public final class SqlErrors {
     }
 
     private static String unknown(String word) {
-        return "Unknown statement \"" + word + "\": only SELECT, WITH ... SELECT, SHOW TABLES, DESCRIBE, DROP TABLE and SYNC are supported.";
+        return "Unknown statement \"" + word + "\": only SELECT, WITH ... SELECT, SHOW TABLES, SHOW LAG, DESCRIBE, DROP TABLE and SYNC are supported.";
     }
 
     public static void assertMessage(BadInput input, SQLException error) {

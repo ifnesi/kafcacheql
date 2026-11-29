@@ -303,8 +303,21 @@ class CliIT {
         assertTrue(TestStack.topicExists(topic));
         // PLAN §8.7: SHOW patterns share SYNC syntax and matching; filters and offline visibility apply.
         String other = TestStack.uniqueTopic("cli-other"), filtered = TestStack.uniqueTopic("cli-filtered");
-        TestStack.createTopic(other, 1, Map.of()); TestStack.createTopic(filtered, 1, Map.of());
+        TestStack.createTopic(other, 2, Map.of("cleanup.policy", "compact")); TestStack.createTopic(filtered, 1, Map.of());
         String listed = url + "&topics.include=" + topic + "|" + other + "|" + filtered + "&topics.exclude=" + filtered;
+        // §8.7/§12.2: uncached modes and partition counts come from Kafka, but no records are fetched.
+        var uncached = run("", "--mode", "json", listed, "SHOW TABLES");
+        assertEquals(0, uncached.status(), uncached.messages()); assertEquals("", uncached.messages());
+        var tables = JSON.readTree(uncached.out()); assertEquals(2, tables.size());
+        for (var table : tables) {
+            boolean compacted = table.get("table_name").textValue().equals(other);
+            assertEquals(compacted ? "compacted" : "append", table.get("mode").textValue());
+            assertEquals(compacted ? 2 : 1, table.get("partitions").intValue());
+            assertTrue(table.get("cached_rows").isNull()); assertTrue(table.get("cached_bytes").isNull());
+        }
+        var forced = run("", "--mode", "json", listed + "&topic." + other + ".mode=append", "SHOW TABLES " + other);
+        assertEquals(0, forced.status(), forced.messages()); assertEquals("", forced.messages());
+        assertEquals("append", JSON.readTree(forced.out()).get(0).get("mode").textValue());
         try (var c = DriverManager.getConnection(listed); var statement = c.createStatement();
              var rows = statement.executeQuery("SELECT n FROM \"" + topic + "\"")) { assertTrue(rows.next()); }
         for (boolean offline : List.of(false, true)) {
@@ -335,6 +348,24 @@ class CliIT {
         }
     }
 
+    /** PLAN §8.7 / §14.1: lag is available in the shaded CLI, counts new offsets and supports patterns. */
+    @Test void showLagThroughTheShadedCli() throws Exception {
+        String topic = topic(), url = url(topic);
+        var first = run("", "--mode", "json", url, "SYNC " + topic, "SHOW LAG " + topic);
+        assertEquals(0, first.status(), first.messages()); assertEquals("", first.messages());
+        var initial = JSON.readTree(first.out().lines().toList().get(1)).get(0);
+        assertEquals(1, initial.get("cached_up_to").longValue()); assertEquals(0, initial.get("lag").longValue());
+        TestStack.send(topic, 0, null, null, "{\"n\":8}".getBytes(StandardCharsets.UTF_8), null);
+        var lag = run("", "--mode", "json", url, "SHOW LAG *" + topic.substring(0, topic.length()-1) + "? BY PARTITION", "SHOW LAG no-such-*");
+        assertEquals(0, lag.status(), lag.messages()); assertEquals("", lag.messages());
+        var row = JSON.readTree(lag.out().lines().toList().getFirst()).get(0);
+        assertEquals(0, row.get("partition").intValue()); assertFalse(row.has("partitions"));
+        assertEquals(1, row.get("cached_up_to").longValue()); assertEquals(2, row.get("kafka_end").longValue()); assertEquals(1, row.get("lag").longValue());
+        assertEquals("[]", lag.out().lines().toList().get(1));
+        var offline = run("", url + "&offline=true", "SHOW LAG");
+        assertEquals(1, offline.status()); assertEquals("ERROR: SHOW LAG needs Kafka and cannot run offline.\n", offline.messages());
+    }
+
     /** §14.1: real terminal, prompt/quit/exit/EOF, errors continue, Ctrl-C cancels, in-memory history. */
     @Test void interactiveSessionThroughARealPty() throws Exception {
         String topic = topic(), url = url(topic) + "&topics.include=" + topic + ".*|shop-" + topic;
@@ -342,6 +373,7 @@ class CliIT {
         TestStack.createTopic(topic + "-north-a", 1, Map.of());
         TestStack.createTopic(topic + "-north-b", 1, Map.of());
         TestStack.createTopic(topic + "-south", 1, Map.of());
+        pty(topic, url, "printing");
         pty(topic, url);
     }
 

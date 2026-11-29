@@ -42,7 +42,7 @@ JDBC columns.
 | JDBC call (in DBeaver, for example) | Kafka and Schema Registry calls | In the cache | Topic permission |
 |---|---|---|---|
 | Connect | Looks up the cluster ID when opening shared Kafka clients | Opens or creates the cache and checks its cluster ID | |
-| `getTables()`: the navigator, and its Refresh | Lists topics on every call | Queues background drops for cached topics Kafka no longer lists | Describe; topics without it aren't listed |
+| `getTables()`: the navigator, and its Refresh | Lists topics on every call; for topics not cached yet, describes them and reads their configs (two batched requests) | Queues background drops for cached topics Kafka no longer lists | Describe; topics without it aren't listed |
 | `getColumns()`: expanding a table, autocomplete | None | Reads columns for topics in the latest listing or cache; uncached topics have only built-in columns | |
 | First `SELECT` on a topic (DBeaver's double-click runs `SELECT *`) | Lists topics to resolve an uncached name; reads config, description and offsets, then fetches the query's window. Schema Registry loads each record's schema ID or GUID and its fixed-version references as needed | Creates the topic's table and view and fills them | Describe and Read; DescribeConfigs or [per-topic settings](configuration.md#per-topic-settings) |
 | Later `SELECT`s | Topic description and start/end offsets, then missing records only. Config is cached per connection by topic ID | Updates rows and view columns | Describe and Read |
@@ -50,6 +50,7 @@ JDBC columns.
 | `SHOW TABLES` | As `getTables()`. Offline, none | As `getTables()`: queues background drops for cached topics Kafka no longer lists | As `getTables()` |
 | `DESCRIBE` | Lists topics when an online name isn't cached; otherwise none | Reads cached columns | As `getTables()` |
 | `DROP TABLE` | None | Deletes the topic's cached records and offsets; Kafka is unchanged | |
+| `SHOW LAG` | For cached topics: describes them and reads their end offsets, in batched requests sent together; also reads the start of any partition with nothing cached. Offline, refused | Reads cached offsets; never fetches records | Describe |
 | `SYNC` | Lists topics, then as a later `SELECT`, fetching everything new | Adds rows; holds a lock file beside the cache while it runs | Describe and Read |
 | Any call with `offline=true` | None | Answers from the cache only | |
 | `getPrimaryKeys()` | A named uncached topic: description and config. Null or a listing pattern: lists topics, then one batched config lookup for uncached modes | Reads cached modes; creates no tables | Describe; DescribeConfigs or a mode override |

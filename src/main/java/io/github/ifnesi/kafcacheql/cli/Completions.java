@@ -8,10 +8,11 @@ import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
-import java.util.function.BooleanSupplier;
+import java.util.function.Supplier;
 import org.jline.reader.Candidate;
 import org.jline.reader.Completer;
 import org.jline.reader.CompletingParsedLine;
@@ -21,23 +22,26 @@ import org.jline.reader.impl.DefaultParser;
 
 /** Supplies candidates and JDBC identifier escaping; JLine does all matching and insertion. */
 final class Completions extends DefaultParser implements Completer, AutoCloseable {
-    private static final List<Candidate> STARTERS = List.of("SELECT", "WITH", "SHOW TABLES", "DESCRIBE",
+    private static final List<Candidate> STARTERS = List.of("SELECT", "WITH", "SHOW TABLES", "SHOW LAG", "DESCRIBE",
             "SYNC", "DROP TABLE", "help", "quit", "exit", "mode").stream().map(Candidate::new).toList();
     private static final List<Candidate> WORDS = List.of("SELECT", "FROM", "WHERE", "ORDER BY", "GROUP BY",
             "LIMIT", "HAVING", "JOIN", "LEFT JOIN", "ON", "AS", "AND", "OR", "WITH", "UNION ALL",
-            "SHOW TABLES", "DESCRIBE", "SYNC", "DROP TABLE", "help", "quit", "exit", "mode")
+            "SHOW TABLES", "SHOW LAG", "DESCRIBE", "SYNC", "DROP TABLE", "help", "quit", "exit", "mode")
             .stream().map(Candidate::new).toList();
     private static final List<Candidate> MODES = Arrays.stream(Mode.values()).map(Mode::toString).map(Candidate::new).toList();
+    private static final Map<String, List<Candidate>> NEXT_WORD = Map.of(
+            "SHOW", List.of(new Candidate("TABLES"), new Candidate("LAG")), "DROP", List.of(new Candidate("TABLE")), "MODE", MODES);
+    private static final Set<String> BEFORE_TOPIC = Set.of("DESCRIBE", "FROM", "JOIN", "SYNC");
     private final Connection connection;
-    private final BooleanSupplier newStatement;
+    private final Supplier<String> statementPrefix;
     private final ScheduledExecutorService refresh = Executors.newSingleThreadScheduledExecutor(
             Thread.ofPlatform().daemon(true).name("kafcacheql-completions").factory());
     private record Topics(Map<String, String> quoted, List<Candidate> candidates) {}
     private volatile Topics topics = new Topics(Map.of(), List.of());
 
-    Completions(Connection connection, BooleanSupplier newStatement) {
+    Completions(Connection connection, Supplier<String> statementPrefix) {
         this.connection = connection;
-        this.newStatement = newStatement;
+        this.statementPrefix = statementPrefix;
         escapeChars(new char[0]);
         refresh();
         // Test-only clock interval, not a connection setting. Normal sessions refresh at most once a minute.
@@ -66,37 +70,56 @@ final class Completions extends DefaultParser implements Completer, AutoCloseabl
         var parsed = (CompletionLine) line;
         if (parsed.firstWord) {
             candidates.addAll(STARTERS);
-        } else if (parsed.modeNames) {
-            candidates.addAll(MODES);
+        } else if (parsed.nextWords != null) {
+            candidates.addAll(parsed.nextWords);
         } else {
-            candidates.addAll(WORDS);
+            if (parsed.showLag) candidates.add(new Candidate("BY PARTITION"));
+            else if (!parsed.topicNames) candidates.addAll(WORDS);
             candidates.addAll(parsed.names.candidates());
         }
     }
 
+    @Override public boolean isDelimiterChar(CharSequence buffer, int pos) {
+        return buffer.charAt(pos) == ',' || super.isDelimiterChar(buffer, pos);
+    }
+
     @Override public ParsedLine parse(String line, int cursor, ParseContext context) {
         var parsed = (CompletingParsedLine) super.parse(line, cursor, context);
-        return new CompletionLine(parsed, topics);
+        String prefix = statementPrefix.get();
+        var statement = prefix.isEmpty() ? parsed : super.parse(prefix + line, prefix.length() + cursor, context);
+        return new CompletionLine(parsed, statement, topics);
     }
 
     private final class CompletionLine extends ArgumentList {
         private final CompletingParsedLine parsed;
         private final Topics names;
         private final boolean firstWord;
-        private final boolean modeNames;
+        private final List<Candidate> nextWords;
+        private final boolean topicNames;
+        private final boolean showLag;
 
-        CompletionLine(CompletingParsedLine parsed, Topics names) {
+        CompletionLine(CompletingParsedLine parsed, ParsedLine statement, Topics names) {
             super(parsed.line(), parsed.words(), parsed.wordIndex(), parsed.wordCursor(), parsed.cursor(),
                     null, parsed.rawWordCursor(), parsed.rawWordLength());
             this.parsed = parsed;
             this.names = names;
-            firstWord = newStatement.getAsBoolean() && parsed.wordIndex() == 0;
-            modeNames = newStatement.getAsBoolean() && parsed.wordIndex() == 1
-                    && Ascii.equalsIgnoreCase(parsed.words().getFirst(), "mode");
+            var before = statement.words().subList(0, statement.wordIndex());
+            firstWord = before.isEmpty();
+            String previous = firstWord ? "" : Ascii.toUpperCase(before.getLast());
+            nextWords = before.size() == 1 ? NEXT_WORD.get(previous) : null;
+            showLag = before.size() >= 2 && Ascii.equalsIgnoreCase(before.getFirst(), "SHOW")
+                    && Ascii.equalsIgnoreCase(before.get(1), "LAG");
+            // JLine supplies the words, including those on earlier lines and after pattern commas.
+            topicNames = BEFORE_TOPIC.contains(previous)
+                    || !before.isEmpty() && Ascii.equalsIgnoreCase(before.getFirst(), "SYNC")
+                    || before.size() >= 2 && previous.equals("TABLE")
+                            && Ascii.equalsIgnoreCase(before.get(before.size() - 2), "DROP")
+                    || before.size() >= 2 && Ascii.equalsIgnoreCase(before.getFirst(), "SHOW")
+                            && Ascii.equalsIgnoreCase(before.get(1), "TABLES");
         }
 
         @Override public CharSequence escape(CharSequence candidate, boolean complete) {
-            String quoted = firstWord || modeNames ? null : names.quoted().get(candidate.toString());
+            String quoted = firstWord || nextWords != null ? null : names.quoted().get(candidate.toString());
             return complete && quoted != null ? quoted : parsed.escape(candidate, complete);
         }
     }

@@ -122,15 +122,46 @@ These statements act on the local cache only. None of them changes anything in K
 
 | Statement | Result |
 |---|---|
-| `SHOW TABLES` | One row per topic: `table_name`, `mode`, `partitions`, `cached_rows`, `cached_bytes`. The last four are NULL for a topic with nothing cached |
+| `SHOW TABLES` | One row per topic: `table_name`, `mode`, `partitions`, `cached_rows`, `cached_bytes`. For a topic with nothing cached, `mode` and `partitions` come from Kafka and the last two are NULL |
 | `SHOW TABLES shop-order*, customers` | The same, for topics matching any of the [patterns](#patterns) |
+| `SHOW LAG` | How far each cached topic is behind Kafka: `table_name`, `partitions`, `cached_up_to`, `kafka_end`, `lag`, `newest_cached`. See [SHOW LAG](#show-lag) |
+| `SHOW LAG shop-* BY PARTITION` | The same per partition, for topics matching the [patterns](#patterns) |
 | `DESCRIBE "orders"` | One row per column: `column_name`, `type`. Before a topic's first query, only the built-in columns |
 | `DROP TABLE "orders"` | Deletes the topic's cached records and offsets. **The Kafka topic is not deleted.** The next online query fetches it again |
 | `SYNC "orders", "customers"` | Brings topics up to date, and returns `table_name` and `fetched_records` for each |
 
 `SHOW TABLES` lists the same topics as your tool's navigator; offline, it lists the cached ones. Counting rows
-and bytes reads the cache, so it takes longer on a large cache. `DROP TABLE IF EXISTS` doesn't fail when the
-topic has nothing cached.
+and bytes reads the cache, so it takes longer on a large cache. For topics with nothing cached, it asks Kafka
+for their mode and partition count in one batched lookup; offline, or if Kafka can't answer, those stay NULL,
+with a warning when Kafka couldn't answer. `DROP TABLE IF EXISTS` doesn't fail when the topic has nothing
+cached.
+
+### SHOW LAG
+
+`SHOW LAG` shows how far the cache is behind Kafka, for topics with something cached; topics with nothing
+cached are left out (`SHOW TABLES` lists them):
+
+```sql
+SHOW LAG shop-orders BY PARTITION;
+```
+
+```text
+table_name  | partition | cached_up_to | kafka_end | lag | newest_cached
+------------+-----------+--------------+-----------+-----+------------------------
+shop-orders | 0         | 22011        | 22011     | 0   | 2026-11-29 15:37:06.371
+shop-orders | 1         | 21298        | 21298     | 0   | 2026-11-29 15:37:03.371
+shop-orders | 2         | 21414        | 21414     | 0   | 2026-11-29 15:37:04.371
+```
+
+`cached_up_to` is where the next `SYNC` would start, `kafka_end` is Kafka's current end, and `lag` the
+difference: what the next `SYNC` would fetch. `newest_cached` is the newest cached record's time. Without
+`BY PARTITION`, each topic's partitions are added up in one row. Lag counts offsets, not records: transaction
+markers and compaction leave gaps, so it can be more than the records still to come. It only measures new
+data after the newest cached offset; older gaps, such as ranges an earlier query skipped, aren't counted.
+A partition added to a topic after it was cached counts from its first offset, with an empty `newest_cached`,
+since the next `SYNC` would fetch all of it. `SHOW LAG` asks Kafka for the topics' current partitions and end
+offsets in batched requests sent together, never fetches records and never writes; an offline connection
+refuses it.
 
 ### SYNC or SELECT
 
@@ -147,8 +178,8 @@ connection refuses it.
 
 ### Patterns
 
-`SYNC` and `SHOW TABLES` take topic names, written with or without quotes, with `*` matching any run of
-characters and `?` one character:
+`SYNC`, `SHOW TABLES` and `SHOW LAG` take topic names, written with or without quotes, with `*` matching any
+run of characters and `?` one character:
 
 ```sql
 SYNC demo-*, *-shop*, orders-20??;
@@ -156,7 +187,7 @@ SHOW TABLES "*emo-20??";
 ```
 
 Patterns are case-sensitive and match the topics the navigator lists. For `SYNC`, a pattern that matches no
-topic fails the statement before anything is fetched; `SHOW TABLES` just returns no rows.
+topic fails the statement before anything is fetched; `SHOW TABLES` and `SHOW LAG` just return no rows.
 
 ## Examples
 

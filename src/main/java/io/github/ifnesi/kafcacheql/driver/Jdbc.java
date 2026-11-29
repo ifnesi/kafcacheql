@@ -4,6 +4,7 @@ import static io.github.ifnesi.kafcacheql.config.ConfigErrors.sentence;
 import static io.github.ifnesi.kafcacheql.util.ControlCharacters.escape;
 
 import io.github.ifnesi.kafcacheql.cache.StorageDdl;
+import io.github.ifnesi.kafcacheql.cache.PartitionStore;
 import io.github.ifnesi.kafcacheql.cache.TopicRegistry;
 import io.github.ifnesi.kafcacheql.cache.TypedViews;
 import io.github.ifnesi.kafcacheql.config.DriverLoader;
@@ -33,6 +34,7 @@ import javax.sql.rowset.RowSetProvider;
 
 /** JDBC wrappers: unsupported operations are explicit; schema-derived values are checked before conversion. */
 final class Jdbc {
+    private static final org.slf4j.Logger LOG = org.slf4j.LoggerFactory.getLogger(Jdbc.class);
     private Jdbc() {}
 
     static Connection connection(CacheContext.Lease cache, String url) { return new ConnectionHandler(cache, url).proxy; }
@@ -79,6 +81,10 @@ final class Jdbc {
         final Set<MetadataRows> metadataResults = ConcurrentHashMap.newKeySet();
         final MetadataHandler metadata = new MetadataHandler(this);
         volatile boolean closed;
+        SQLWarning warnings;
+        synchronized void warning(SQLWarning warning) {
+            if (warnings == null) warnings = warning; else warnings.setNextWarning(warning);
+        }
         ConnectionHandler(CacheContext.Lease cache, String url) { this.cache = cache; this.url = url; }
         void check() throws SQLException { if (closed) throw new SQLException(sentence("Connection is closed"), "08003"); }
         @Override Object invoke(Method method, Object[] args) throws SQLException {
@@ -113,11 +119,12 @@ final class Jdbc {
                     }
                 }
                 case "isReadOnly", "getAutoCommit" -> true;
-                case "setReadOnly", "setAutoCommit", "commit", "rollback", "clearWarnings" -> {
+                case "setReadOnly", "setAutoCommit", "commit", "rollback" -> {
                     if (args.length != 0 && name.equals("rollback")) throw unsupported("savepoints");
                     yield null;
                 }
-                case "getWarnings" -> null;
+                case "getWarnings" -> { synchronized (this) { yield warnings; } }
+                case "clearWarnings" -> { synchronized (this) { warnings = null; } yield null; }
                 case "getMetaData" -> metadata.proxy;
                 case "getCatalog" -> "main";
                 case "getTransactionIsolation" -> Connection.TRANSACTION_NONE;
@@ -197,7 +204,7 @@ final class Jdbc {
             }
             Set<String> listed = name.equals("getTables") ? refreshTopics(null) : topicSnapshot();
             Map<String, String> keys = name.equals("getPrimaryKeys") ? primaryKeys((String) args[2]) : Map.of();
-            Object result = connection.cache.read(reader -> {
+            Object result = connection.cache.read(null, reader -> {
                 DatabaseMetaData sqlite = reader.getMetaData();
                 try (var match = reader.prepareStatement("SELECT ? LIKE ? ESCAPE '\\'")) {
                     return switch (name) {
@@ -212,7 +219,7 @@ final class Jdbc {
                         case "getTableTypes" -> {
                             try (var s = reader.createStatement()) { yield copy(s.executeQuery("SELECT 'TABLE' AS TABLE_TYPE")); }
                         }
-                        case "getTables" -> tables(reader, sqlite, match, args, listed, List.of(), null);
+                        case "getTables" -> tables(reader, sqlite, match, args, listed, List.of(), null, connection::warning);
                         case "getColumns" -> columns(reader, sqlite, match, args, listed);
                         case "getPrimaryKeys" -> {
                             CachedRowSet rows;
@@ -275,7 +282,7 @@ final class Jdbc {
             }
         }
 
-        private record Table(String topic, String view, long generation, String mode, int partitions) {}
+        private record Table(String topic, String view, Long generation, String mode, Integer partitions) {}
         private record Key(String topic, String view, String mode) {}
         private record Column(String name, JDBCType type) {}
 
@@ -359,23 +366,19 @@ final class Jdbc {
 
         private synchronized Set<String> topicSnapshot() { return topics; }
 
-        CachedRowSet showTables(List<String> patterns, Execution execution) throws SQLException {
+        CachedRowSet showTables(List<String> patterns, Execution execution, List<SQLWarning> warnings) throws SQLException {
             var listed = refreshTopics(execution);
             return connection.cache.read(execution, reader -> {
                 var result = empty(new Column("table_name", JDBCType.VARCHAR), new Column("mode", JDBCType.VARCHAR),
                         new Column("partitions", JDBCType.INTEGER), new Column("cached_rows", JDBCType.BIGINT), new Column("cached_bytes", JDBCType.BIGINT));
-                var stored = cached(reader);
-                try (var match = reader.prepareStatement("SELECT ? LIKE ? ESCAPE '\\'");
-                     var tables = tables(reader, reader.getMetaData(), match, new Object[]{null, null, null, null}, listed, patterns, execution)) {
-                    var byView = new HashMap<String, Table>(); stored.values().forEach(t -> byView.put(t.view(), t));
-                    tables.beforeFirst();
-                    while (tables.next()) {
-                        execution.check(); String name = tables.getString("TABLE_NAME");
-                        if (name.startsWith("$")) continue;
-                        var values = new HashMap<String, Object>(); values.put("table_name", name);
-                        Table table = byView.get(name);
-                        if (table != null) {
-                            values.put("mode", table.mode()); values.put("partitions", table.partitions());
+                try (var match = reader.prepareStatement("SELECT ? LIKE ? ESCAPE '\\'")) {
+                    var tables = listedTables(reader, match, new Object[]{null, null, null, null}, listed, patterns, execution, warnings::add);
+                    for (var table : tables.values()) {
+                        execution.check();
+                        if (table.topic() == null) continue;
+                        var values = new HashMap<String, Object>(); values.put("table_name", table.view());
+                        values.put("mode", table.mode()); values.put("partitions", table.partitions());
+                        if (table.generation() != null) {
                             try (var s = reader.createStatement(); var count = s.executeQuery("SELECT count(*) FROM " + StorageDdl.quote(StorageDdl.tableName(table.generation())))) {
                                 count.next(); values.put("cached_rows", count.getLong(1));
                             }
@@ -408,6 +411,58 @@ final class Jdbc {
                 if (result.size() == 0) { result.close(); throw new SQLException(sentence("Unknown table " + name), "42S02"); }
                 result.beforeFirst(); return result;
             });
+        }
+
+        CachedRowSet showLag(List<String> patterns, boolean byPartition, Execution execution) throws SQLException {
+            if (connection.cache.config().offline()) throw new SQLException("SHOW LAG needs Kafka and cannot run offline.", "08006");
+            return connection.cache.read(execution, reader -> {
+                var result = empty(new Column("table_name", JDBCType.VARCHAR),
+                        new Column(byPartition ? "partition" : "partitions", JDBCType.INTEGER),
+                        new Column("cached_up_to", JDBCType.BIGINT), new Column("kafka_end", JDBCType.BIGINT),
+                        new Column("lag", JDBCType.BIGINT), new Column("newest_cached", JDBCType.TIMESTAMP));
+                var stored = cached(reader);
+                var names = new TreeMap<String, String>();
+                for (var table : stored.values()) if (visible(table.topic())) names.put(table.view(), table.topic());
+                var selected = matchingTopics(reader, names, patterns, execution, false);
+                var cachedOffsets = new TreeMap<String, Map<Integer, Long>>();
+                for (String topic : selected.values()) {
+                    var bounds = PartitionStore.cachedBounds(reader, stored.get(topic).generation());
+                    // A floor without any covered offsets isn't cached progress: SYNC starts at Kafka's log start.
+                    bounds.ends().entrySet().removeIf(e -> e.getValue().equals(bounds.starts().get(e.getKey())));
+                    cachedOffsets.put(topic, bounds.ends());
+                }
+                var offsets = connection.cache.lagOffsets(cachedOffsets, execution);
+                for (var entry : selected.entrySet()) {
+                    execution.check();
+                    var table = stored.get(entry.getValue());
+                    var cachedEnds = cachedOffsets.get(table.topic());
+                    var timestamps = CacheContext.Lease.newestTimestamps(reader, table.generation());
+                    long cachedUpTo = 0, kafkaEnd = 0;
+                    Long newest = null;
+                    int count = offsets.partitions().get(table.topic());
+                    for (int partition = 0; partition < count; partition++) {
+                        var tp = new org.apache.kafka.common.TopicPartition(table.topic(), partition);
+                        Long cachedEnd = cachedEnds.get(partition);
+                        if (cachedEnd == null) cachedEnd = offsets.starts().get(tp);
+                        long end = offsets.ends().get(tp);
+                        Long timestamp = timestamps.get(partition);
+                        if (byPartition) addLag(result, entry.getKey(), "partition", partition, cachedEnd, end, timestamp);
+                        cachedUpTo += cachedEnd; kafkaEnd += end;
+                        if (timestamp != null && (newest == null || timestamp > newest)) newest = timestamp;
+                    }
+                    if (!byPartition) addLag(result, entry.getKey(), "partitions", count, cachedUpTo, kafkaEnd, newest);
+                }
+                result.beforeFirst(); return result;
+            });
+        }
+
+        private static void addLag(CachedRowSet rows, String table, String dimension, int number,
+                long cached, long end, Long newest) throws SQLException {
+            var values = new HashMap<String, Object>();
+            values.put("table_name", table); values.put(dimension, number);
+            values.put("cached_up_to", cached); values.put("kafka_end", end); values.put("lag", Math.max(0, end - cached));
+            values.put("newest_cached", newest == null ? null : new Timestamp(newest));
+            add(rows, values);
         }
 
         /** Resolve all patterns against the same filtered list before any sync is allowed to fetch. */
@@ -475,24 +530,48 @@ final class Jdbc {
             return names;
         }
         private CachedRowSet tables(Connection reader, DatabaseMetaData sqlite, PreparedStatement match, Object[] args,
-                                    Set<String> listed, List<String> patterns, Execution execution) throws SQLException {
+                Set<String> listed, List<String> patterns, Execution execution, java.util.function.Consumer<SQLWarning> warnings) throws SQLException {
             var rows = copy(sqlite.getTables(null, null, ABSENT, null));
-            if (!namespace(match, args[0], args[1]) || args[3] != null && !List.of((String[]) args[3]).contains("TABLE")) return rows;
+            for (var table : listedTables(reader, match, args, listed, patterns, execution, warnings).values()) {
+                var remarks = new ArrayList<String>();
+                if (table.mode() != null) remarks.add(table.mode());
+                if (table.partitions() != null) remarks.add(table.partitions() + " partitions");
+                add(rows, Map.of("TABLE_CAT", "main", "TABLE_SCHEM", "main", "TABLE_NAME", table.view(),
+                        "TABLE_TYPE", "TABLE", "REMARKS", String.join(", ", remarks)));
+            }
+            return rows;
+        }
+
+        /** Both listings filter first, then look up only the selected topics missing from the cache. */
+        private Map<String, Table> listedTables(Connection reader, PreparedStatement match, Object[] args,
+                Set<String> listed, List<String> patterns, Execution execution, java.util.function.Consumer<SQLWarning> warnings) throws SQLException {
+            var result = new TreeMap<String, Table>();
+            if (!namespace(match, args[0], args[1]) || args[3] != null && !List.of((String[]) args[3]).contains("TABLE")) return result;
             var stored = cached(reader);
             var names = new TreeMap<String, String>();
-            var views = TopicRegistry.viewNames(reader, listed);
-            for (String topic : listed) {
-                if (!visible(topic)) continue;
-                Table table = stored.get(topic);
-                names.put(views.get(topic),
-                        table == null ? "" : table.mode() + ", " + table.partitions() + " partitions");
-            }
+            TopicRegistry.viewNames(reader, listed).forEach((topic, view) -> { if (visible(topic)) names.put(view, topic); });
             if (connection.cache.config().metadataShowInternal()) {
-                for (String name : internalNames(reader)) names.put(name, "");
+                for (String name : internalNames(reader)) names.put(name, null);
             }
-            for (var entry : matchingTopics(reader, names, patterns, execution, false).entrySet()) if (matches(match, entry.getKey(), args[2])) add(rows,
-                    Map.of("TABLE_CAT", "main", "TABLE_SCHEM", "main", "TABLE_NAME", entry.getKey(), "TABLE_TYPE", "TABLE", "REMARKS", entry.getValue()));
-            return rows;
+            var missing = new java.util.HashSet<String>();
+            for (var entry : matchingTopics(reader, names, patterns, execution, false).entrySet()) {
+                if (!matches(match, entry.getKey(), args[2])) continue;
+                Table table = stored.get(entry.getValue());
+                if (table == null) {
+                    table = new Table(entry.getValue(), entry.getKey(), null, null, null);
+                    if (table.topic() != null) missing.add(table.topic());
+                }
+                result.put(entry.getKey(), table);
+            }
+            var details = connection.cache.topicMetadata(missing, execution, warning -> {
+                LOG.warn("{}", escape(warning.getMessage())); warnings.accept(warning);
+            });
+            result.replaceAll((view, table) -> {
+                var info = table.topic() == null ? null : details.get(table.topic());
+                return info == null ? table : new Table(table.topic(), view, null,
+                        info.mode() == null ? null : info.mode().value(), info.partitions());
+            });
+            return result;
         }
 
         private CachedRowSet columns(Connection reader, DatabaseMetaData sqlite, PreparedStatement match, Object[] args, Set<String> listed) throws SQLException {
@@ -703,8 +782,13 @@ final class Jdbc {
                         updateCount = 0; finish(active); return;
                     }
                     cursor = switch (command.kind()) {
-                        case SHOW -> QueryPipeline.Cursor.detached(connection.metadata.showTables(command.patterns(), active), active, List.of());
+                        case SHOW -> {
+                            var notices = new ArrayList<SQLWarning>();
+                            var rows = connection.metadata.showTables(command.patterns(), active, notices);
+                            yield QueryPipeline.Cursor.detached(rows, active, notices);
+                        }
                         case DESCRIBE -> QueryPipeline.Cursor.detached(connection.metadata.describe(command.table(), active), active, List.of());
+                        case LAG -> QueryPipeline.Cursor.detached(connection.metadata.showLag(command.patterns(), command.byPartition(), active), active, List.of());
                         case SYNC -> sync(command, active);
                         case DROP -> throw new AssertionError();
                     };

@@ -117,7 +117,7 @@ transforms then drop, mask or change fields before the sync worker writes the re
 
   <!-- To Kafka -->
   <path class="line dash" marker-end="url(#arrow)" d="M325,228 H365 V142 H800"/>
-  <text class="label" x="580" y="135" text-anchor="middle">topic list, description and offsets (per query)</text>
+  <text class="label" x="580" y="135" text-anchor="middle">topic discovery and offset checks, as needed online</text>
   <path class="line" marker-end="url(#arrow)" d="M500,215 V172 H800"/>
   <text class="label" x="650" y="192" text-anchor="middle">fetch missing records</text>
 

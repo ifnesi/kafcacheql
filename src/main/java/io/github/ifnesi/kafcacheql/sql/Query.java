@@ -31,16 +31,17 @@ import net.sf.jsqlparser.util.TablesNamesFinder;
 
 /** One execution's SQL tree: validate the entire statement before resolving any table. */
 public record Query(Select select, List<Reference> references, Set<Integer> parameters, Command command) {
-    public enum Kind { SHOW, DESCRIBE, DROP, SYNC }
-    public record Command(Kind kind, String table, boolean ifExists, List<String> patterns) {}
+    public enum Kind { SHOW, LAG, DESCRIBE, DROP, SYNC }
+    public record Command(Kind kind, String table, boolean ifExists, List<String> patterns, boolean byPartition) {}
     private static final Set<String> START_WORDS = Set.of("SELECT", "WITH", "SHOW", "DESCRIBE", "DROP", "SYNC");
     private static final String GLOB = "[A-Za-z0-9._?*\\-]+";
     private static final java.util.regex.Pattern TOPIC_PATTERN = java.util.regex.Pattern.compile(
             "(?:" + GLOB + "|\"" + GLOB + "\"|`" + GLOB + "`|\\[" + GLOB + "\\])");
     private static final java.util.regex.Pattern PATTERN_COMMAND = java.util.regex.Pattern.compile(
-            "(?i)\\s*(SYNC|SHOW\\s+TABLES)(?=\\s|;|$)");
+            "(?i)\\s*(SYNC|SHOW\\s+(TABLES|LAG))(?=\\s|;|$)");
+    private static final java.util.regex.Pattern BY_PARTITION = java.util.regex.Pattern.compile("(?i)(?:^|\\s)BY\\s+PARTITION$");
     private static Query command(Kind kind, String table, boolean ifExists, List<String> patterns) {
-        return new Query(null, List.of(), Set.of(), new Command(kind, table, ifExists, patterns));
+        return new Query(null, List.of(), Set.of(), new Command(kind, table, ifExists, patterns, false));
     }
     public record Reference(Table table, ResolvedTable target, PlainSelect select) {}
     @FunctionalInterface public interface Resolver { ResolvedTable resolve(String name) throws SQLException; }
@@ -118,6 +119,11 @@ public record Query(Select select, List<Reference> references, Set<Integer> para
         if (!head.lookingAt()) return null;
         String tail = sql.substring(head.end()).strip();
         if (tail.endsWith(";")) tail = tail.substring(0, tail.length() - 1).strip();
+        Kind kind = Ascii.equalsIgnoreCase(head.group(1), "SYNC") ? Kind.SYNC
+                : Ascii.equalsIgnoreCase(head.group(2), "LAG") ? Kind.LAG : Kind.SHOW;
+        var suffix = BY_PARTITION.matcher(tail);
+        boolean byPartition = kind == Kind.LAG && suffix.find();
+        if (byPartition) tail = tail.substring(0, suffix.start()).strip();
         var patterns = new ArrayList<String>();
         if (!tail.isEmpty()) for (String item : tail.split(",", -1)) {
             String pattern = item.strip();
@@ -126,8 +132,7 @@ public record Query(Select select, List<Reference> references, Set<Integer> para
             char first = pattern.charAt(0);
             patterns.add(first == '"' || first == '`' || first == '[' ? pattern.substring(1, pattern.length() - 1) : pattern);
         }
-        return command(Ascii.equalsIgnoreCase(head.group(1), "SYNC") ? Kind.SYNC : Kind.SHOW,
-                null, false, List.copyOf(patterns));
+        return new Query(null, List.of(), Set.of(), new Command(kind, null, false, List.copyOf(patterns), byPartition));
     }
 
     private static void validateStart(Token first, Throwable cause) throws SQLException {
@@ -139,21 +144,22 @@ public record Query(Select select, List<Reference> references, Set<Integer> para
         if (Ascii.equalsIgnoreCase(word, "SYNC")) throw patternSyntax(Kind.SYNC, cause);
         if (!START_WORDS.contains(Ascii.toUpperCase(word))) {
             throw new SQLException(sentence("Unknown statement \"" + word
-                    + "\": only SELECT, WITH ... SELECT, SHOW TABLES, DESCRIBE, DROP TABLE and SYNC are supported."), "42000", cause);
+                    + "\": only SELECT, WITH ... SELECT, SHOW TABLES, SHOW LAG, DESCRIBE, DROP TABLE and SYNC are supported."), "42000", cause);
         }
         Token second = first.next;
         if (second != null && Ascii.equalsIgnoreCase(word, "DROP") && !Ascii.equalsIgnoreCase(second.image, "TABLE"))
             throw new SQLException(sentence("Only DROP TABLE is supported."), "42000", cause);
         if (second != null && Ascii.equalsIgnoreCase(word, "SHOW")) {
-            if (!Ascii.equalsIgnoreCase(second.image, "TABLES")) throw syntaxError(second, cause);
-            if (cause != null) throw patternSyntax(Kind.SHOW, cause);
+            boolean lag = Ascii.equalsIgnoreCase(second.image, "LAG");
+            if (!lag && !Ascii.equalsIgnoreCase(second.image, "TABLES")) throw syntaxError(second, cause);
+            if (lag || cause != null) throw patternSyntax(lag ? Kind.LAG : Kind.SHOW, cause);
         }
     }
 
     private static SQLException patternSyntax(Kind kind, Throwable cause) {
-        String statement = kind == Kind.SYNC ? "SYNC" : "SHOW TABLES";
+        String statement = switch (kind) { case SYNC -> "SYNC"; case LAG -> "SHOW LAG"; default -> "SHOW TABLES"; };
         return new SQLException(sentence(statement + " expects topic names or patterns separated by commas, such as "
-                + statement + " orders, shop-*."), "42000", cause);
+                + statement + " orders, shop-*" + (kind == Kind.LAG ? ", optionally followed by BY PARTITION." : ".")), "42000", cause);
     }
 
     private static SQLException syntaxError(Token token, Throwable cause) {
@@ -174,7 +180,7 @@ public record Query(Select select, List<Reference> references, Set<Integer> para
     }
 
     private static SQLException unsupportedStatement() {
-        return new SQLException(sentence("Only one SELECT, WITH ... SELECT, SHOW TABLES, DESCRIBE, DROP TABLE or SYNC statement is supported"), "42000");
+        return new SQLException(sentence("Only one SELECT, WITH ... SELECT, SHOW TABLES, SHOW LAG, DESCRIBE, DROP TABLE or SYNC statement is supported"), "42000");
     }
 
     private static void restoreIdentifier(Table table) {

@@ -345,6 +345,155 @@ class JdbcIT {
         }
     }
 
+    /** PLAN §8.7: SHOW LAG counts only new offsets over current partitions, with batched read_committed lookups;
+     * cached topics only, no fetch or write, older holes ignored, per-partition values add up. */
+    @Test void showLagCountsNewOffsetsWithoutFetching() throws Exception {
+        String base = TestStack.uniqueTopic("jdbc-lag"), append = base + "-append", compact = base + "-compact", uncached = base + "-uncached";
+        for (String topic : List.of(append, compact, uncached)) TestStack.createTopic(topic, 2,
+                Map.of("cleanup.policy", topic.equals(compact) ? "compact" : "delete"));
+        var p = settings(); p.setProperty("topics.include", base + ".*");
+        for (String topic : List.of(append, compact)) { p.setProperty("topic." + topic + ".value.format", "json"); p.setProperty("topic." + topic + ".key.format", "string"); }
+        long time = System.currentTimeMillis() - 60_000;
+        for (String topic : List.of(append, compact)) for (int partition = 0; partition < 2; partition++) for (int n = 0; n < 3; n++)
+            TestStack.send(topic, partition, time + 100 * partition + n, TestStack.utf8("key"), TestStack.utf8("{\"n\":" + n + "}"), null);
+        try (var c = DriverManager.getConnection(URL, p); var s = c.createStatement();
+             var control = CacheContext.acquire(DriverConfig.load(URL, p)); var clients = KafkaClients.acquire(DriverConfig.load(URL, p))) {
+            // Leave older append offsets uncached. SYNC resumes from the newest covered offset.
+            try (var r = s.executeQuery("SELECT n FROM " + StorageDdl.quote(append) + " WHERE _offset>=2")) { assertEquals(List.of(2, 2), values(r)); }
+            try (var r = s.executeQuery("SYNC " + append + ", " + compact)) { assertTrue(r.next()); }
+            Field adminField = KafkaClients.class.getDeclaredField("admin"); adminField.setAccessible(true);
+            Admin original = (Admin) adminField.get(clients.clients()); var calls = new ArrayList<String>();
+            var holdDescriptions = new AtomicBoolean(true);
+            var releaseDescriptions = new java.util.concurrent.atomic.AtomicReference<Runnable>();
+            var fetches = new AtomicInteger(); control.hooks(new SyncWorker.Hooks() {
+                @Override public void beforeFetch(io.github.ifnesi.kafcacheql.sync.SyncPlan plan) { fetches.incrementAndGet(); }
+            });
+            adminField.set(clients.clients(), Proxy.newProxyInstance(Admin.class.getClassLoader(), new Class<?>[]{Admin.class}, (self, method, args) -> {
+                calls.add(method.getName());
+                if (method.getName().equals("listOffsets")) {
+                    var release = releaseDescriptions.getAndSet(null); if (release != null) release.run();
+                    assertEquals(org.apache.kafka.common.IsolationLevel.READ_COMMITTED,
+                            ((org.apache.kafka.clients.admin.ListOffsetsOptions) args[1]).isolationLevel());
+                }
+                try {
+                    Object result = method.invoke(original, args);
+                    if (method.getName().equals("describeTopics") && holdDescriptions.compareAndSet(true, false)) {
+                        var actual = ((org.apache.kafka.clients.admin.DescribeTopicsResult) result).topicNameValues();
+                        var waiting = new HashMap<String, org.apache.kafka.common.KafkaFuture<org.apache.kafka.clients.admin.TopicDescription>>();
+                        actual.keySet().forEach(name -> waiting.put(name, new org.apache.kafka.common.internals.KafkaFutureImpl<>()));
+                        releaseDescriptions.set(() -> actual.forEach((name, future) -> future.whenComplete((value, error) -> {
+                            var pending = (org.apache.kafka.common.internals.KafkaFutureImpl<org.apache.kafka.clients.admin.TopicDescription>) waiting.get(name);
+                            if (error == null) pending.complete(value); else pending.completeExceptionally(error);
+                        })));
+                        return new org.apache.kafka.clients.admin.DescribeTopicsResult(null, waiting) {};
+                    }
+                    return result;
+                } catch (InvocationTargetException error) { throw error.getCause(); }
+            }));
+            try {
+                s.setQueryTimeout(5); // Descriptions cannot finish until the known-partition end lookup is sent.
+                try (var r = s.executeQuery("SHOW LAG")) {
+                    var rows = lagRows(r, false); assertEquals(Set.of(append, compact), rows.keySet());
+                    for (var row : rows.values()) assertEquals(new LagRow(2, 6, 6, 0, time + 102), row);
+                }
+                s.setQueryTimeout(0);
+                assertEquals(List.of("describeTopics", "listOffsets"), calls); calls.clear();
+                for (String topic : List.of(append, compact)) for (int partition = 0; partition < 2; partition++) for (int n = 3; n < 5; n++)
+                    TestStack.send(topic, partition, time + 100 * partition + n, TestStack.utf8("key"), TestStack.utf8("{\"n\":" + n + "}"), null);
+                try (var r = s.executeQuery("SHOW LAG")) {
+                    var rows = lagRows(r, false);
+                    for (var row : rows.values()) assertEquals(new LagRow(2, 6, 10, 4, time + 102), row);
+                }
+                assertEquals(List.of("describeTopics", "listOffsets"), calls); calls.clear();
+                try (var r = s.executeQuery("SHOW LAG BY PARTITION")) {
+                    var rows = lagRows(r, true); assertEquals(4, rows.size());
+                    for (String topic : List.of(append, compact)) for (int part = 0; part < 2; part++)
+                        assertEquals(new LagRow(part, 3, 5, 2, time + 100 * part + 2), rows.get(topic + ":" + part));
+                }
+                assertEquals(List.of("describeTopics", "listOffsets"), calls); calls.clear();
+                for (String pattern : List.of("*" + base.substring(0, base.length()-1) + "?-append", "\"" + append + "\"", "`" + append + "`", "[" + append + "]")) {
+                    try (var r = s.executeQuery("SHOW LAG " + pattern)) { assertEquals(Set.of(append), lagRows(r, false).keySet()); }
+                    assertEquals(List.of("describeTopics", "listOffsets"), calls); calls.clear();
+                }
+                try (var r = s.executeQuery("SHOW LAG " + append + ", " + compact + " BY PARTITION")) { assertEquals(4, lagRows(r, true).size()); }
+                calls.clear();
+                for (String pattern : List.of(uncached, "no-such-*", append.toUpperCase(Locale.ROOT))) {
+                    try (var r = s.executeQuery("SHOW LAG " + pattern)) { assertTrue(lagRows(r, false).isEmpty()); }
+                    assertTrue(calls.isEmpty(), "no matching cached topics: no lookup");
+                }
+                assertEquals(0, fetches.get(), "SHOW LAG never fetches records");
+                // The old append gap and compacted latest state have not been changed by inspection.
+                assertEquals(Long.valueOf(2), control.read(reader -> { try (var st = reader.createStatement(); var r = st.executeQuery("SELECT count(*) FROM " + StorageDdl.quote(StorageDdl.tableName(TopicRegistry.generation(reader, append).orElseThrow())))) { r.next(); return r.getLong(1); } }));
+                try (var r = s.executeQuery("SYNC " + append + ", " + compact)) { assertTrue(r.next()); }
+                calls.clear(); fetches.set(0);
+                try (var r = s.executeQuery("SHOW LAG")) {
+                    for (var row : lagRows(r, false).values()) assertEquals(new LagRow(2, 10, 10, 0, time + 104), row);
+                }
+                assertEquals(List.of("describeTopics", "listOffsets"), calls); assertEquals(0, fetches.get());
+                // §8.7: lag includes every current partition, even before SYNC has seen it.
+                // Nothing cached starts at Kafka's log start, not zero; inspection never registers it.
+                for (String topic : List.of(append, compact)) {
+                    TestStack.addPartitions(topic, 3);
+                    for (int n = 0; n < 3; n++) TestStack.send(topic, 2, time + 200 + n,
+                            TestStack.utf8("key"), TestStack.utf8("{\"n\":" + n + "}"), null);
+                }
+                TestStack.admin().deleteRecords(Map.of(new org.apache.kafka.common.TopicPartition(append, 2),
+                        org.apache.kafka.clients.admin.RecordsToDelete.beforeOffset(2))).all().get();
+                calls.clear(); fetches.set(0);
+                try (var r = s.executeQuery("SHOW LAG")) {
+                    assertEquals(Map.of(append, new LagRow(3, 12, 13, 1, time + 104),
+                            compact, new LagRow(3, 10, 13, 3, time + 104)), lagRows(r, false));
+                }
+                assertEquals(List.of("describeTopics", "listOffsets", "listOffsets", "listOffsets"), calls); calls.clear();
+                try (var r = s.executeQuery("SHOW LAG BY PARTITION")) {
+                    var rows = lagRows(r, true); assertEquals(6, rows.size());
+                    assertEquals(new LagRow(2, 2, 3, 1, null), rows.get(append + ":2"));
+                    assertEquals(new LagRow(2, 0, 3, 3, null), rows.get(compact + ":2"));
+                    for (String topic : List.of(append, compact)) for (int part = 0; part < 2; part++)
+                        assertEquals(new LagRow(part, 5, 5, 0, time + 100 * part + 4), rows.get(topic + ":" + part));
+                }
+                assertEquals(List.of("describeTopics", "listOffsets", "listOffsets", "listOffsets"), calls);
+                assertEquals(0, fetches.get(), "inspection of new partitions never fetches records");
+                assertEquals(Integer.valueOf(2), control.read(reader -> {
+                    try (var st = reader.createStatement(); var r = st.executeQuery("SELECT max(partition_count) FROM \"$topics\"")) {
+                        r.next(); return r.getInt(1);
+                    }
+                }), "inspection never registers new partitions or changes the cache");
+                int fetched = 0;
+                try (var r = s.executeQuery("SYNC " + append + ", " + compact)) {
+                    while (r.next()) fetched += r.getInt("fetched_records");
+                }
+                assertEquals(4, fetched, "SYNC fetches exactly the lag's available records");
+                calls.clear(); fetches.set(0);
+                try (var r = s.executeQuery("SHOW LAG")) {
+                    for (var row : lagRows(r, false).values()) assertEquals(new LagRow(3, 13, 13, 0, time + 202), row);
+                }
+                assertEquals(0, fetches.get());
+
+            } finally { adminField.set(clients.clients(), original); }
+        }
+        p.setProperty("offline", "true");
+        try (var c = DriverManager.getConnection("jdbc:kafcacheql://", p); var s = c.createStatement()) {
+            var error = assertJdbcThrows(SQLException.class, () -> s.executeQuery("SHOW LAG"));
+            assertEquals("SHOW LAG needs Kafka and cannot run offline.", error.getMessage());
+        }
+    }
+
+    private record LagRow(int dimension, long cached, long end, long lag, Long newest) {}
+    private static Map<String, LagRow> lagRows(ResultSet rows, boolean byPartition) throws SQLException {
+        var columns = rows.getMetaData();
+        assertEquals(List.of("table_name", byPartition ? "partition" : "partitions", "cached_up_to", "kafka_end", "lag", "newest_cached"),
+                java.util.stream.IntStream.rangeClosed(1, columns.getColumnCount()).mapToObj(i -> { try { return columns.getColumnLabel(i); } catch (SQLException e) { throw new AssertionError(e); } }).toList());
+        assertEquals(Types.TIMESTAMP, columns.getColumnType(6));
+        var result = new TreeMap<String, LagRow>();
+        while (rows.next()) {
+            Timestamp newest = rows.getTimestamp("newest_cached");
+            assertNull(result.put(rows.getString(1) + (byPartition ? ":" + rows.getInt(2) : ""),
+                    new LagRow(rows.getInt(2), rows.getLong(3), rows.getLong(4), rows.getLong(5), newest == null ? null : newest.getTime())));
+        }
+        return result;
+    }
+
     /** PLAN §8.7: SHOW uses getTables and dbstat; DESCRIBE uses getColumns, finding unknown online names
      * through the shared topic list. Uncached statistics are NULL; offline lists cached topics only.
      */
@@ -363,9 +512,46 @@ class JdbcIT {
         try (var c = DriverManager.getConnection(URL, p); var s = c.createStatement(); var clients = KafkaClients.acquire(DriverConfig.load(URL, p)); var control = CacheContext.acquire(DriverConfig.load(URL, p))) {
             Field adminField = KafkaClients.class.getDeclaredField("admin"); adminField.setAccessible(true);
             Admin original = (Admin) adminField.get(clients.clients()); var calls = new ArrayList<String>();
+            var lookupFailure = new java.util.concurrent.atomic.AtomicReference<String>("");
+            var configBatches = new ArrayList<Set<String>>();
+            var topicBatches = new ArrayList<Set<String>>();
+            var holdDescriptions = new AtomicBoolean(true);
+            var releaseDescriptions = new java.util.concurrent.atomic.AtomicReference<Runnable>();
             adminField.set(clients.clients(), Proxy.newProxyInstance(Admin.class.getClassLoader(), new Class<?>[]{Admin.class}, (self, method, args) -> {
                 calls.add(method.getName());
-                try { return method.invoke(original, args); } catch (InvocationTargetException e) { throw e.getCause(); }
+                if (method.getName().equals("describeConfigs")) {
+                    @SuppressWarnings("unchecked") var resources = (Collection<org.apache.kafka.common.config.ConfigResource>) args[0];
+                    configBatches.add(resources.stream().map(org.apache.kafka.common.config.ConfigResource::name).collect(java.util.stream.Collectors.toSet()));
+                    var release = releaseDescriptions.getAndSet(null); if (release != null) release.run();
+                    if (!lookupFailure.get().isEmpty()) {
+                        var futures = new HashMap<org.apache.kafka.common.config.ConfigResource, org.apache.kafka.common.KafkaFuture<org.apache.kafka.clients.admin.Config>>();
+                        for (var resource : resources) {
+                            var future = new org.apache.kafka.common.internals.KafkaFutureImpl<org.apache.kafka.clients.admin.Config>();
+                            future.completeExceptionally(lookupFailure.get().equals("denied")
+                                    ? new org.apache.kafka.common.errors.TopicAuthorizationException(Set.of(resource.name()))
+                                    : new org.apache.kafka.common.errors.TimeoutException("Planted metadata timeout"));
+                            futures.put(resource, future);
+                        }
+                        return new org.apache.kafka.clients.admin.DescribeConfigsResult(futures) {};
+                    }
+                }
+                try {
+                    Object result = method.invoke(original, args);
+                    if (method.getName().equals("describeTopics")) {
+                        @SuppressWarnings("unchecked") var names = (Collection<String>) args[0]; topicBatches.add(Set.copyOf(names));
+                        if (holdDescriptions.get()) {
+                            var waiting = new HashMap<String, org.apache.kafka.common.KafkaFuture<org.apache.kafka.clients.admin.TopicDescription>>();
+                            var actual = ((org.apache.kafka.clients.admin.DescribeTopicsResult) result).topicNameValues();
+                            names.forEach(name -> waiting.put(name, new org.apache.kafka.common.internals.KafkaFutureImpl<>()));
+                            releaseDescriptions.set(() -> actual.forEach((name, future) -> future.whenComplete((value, error) -> {
+                                var pending = (org.apache.kafka.common.internals.KafkaFutureImpl<org.apache.kafka.clients.admin.TopicDescription>) waiting.get(name);
+                                if (error == null) pending.complete(value); else pending.completeExceptionally(error);
+                            })));
+                            return new org.apache.kafka.clients.admin.DescribeTopicsResult(null, waiting) {};
+                        }
+                    }
+                    return result;
+                } catch (InvocationTargetException e) { throw e.getCause(); }
             }));
             // §8.7: an online DESCRIBE also finds an uncached topic before any listing.
             try (var r = s.executeQuery("DESCRIBE " + StorageDdl.quote(uncached))) {
@@ -373,15 +559,48 @@ class JdbcIT {
                 assertTrue(names.containsAll(List.of("_partition", "_offset", "_headers"))); assertFalse(names.contains("n"));
             }
             assertEquals(List.of("listTopics"), calls); calls.clear();
+            s.setQueryTimeout(5); // Descriptions cannot finish until the configs batch is sent.
             try (var r = s.executeQuery("SHOW TABLES")) {
                 int count = 0;
-                while (r.next()) { count++; assertNull(r.getObject("mode")); assertNull(r.getObject("partitions"));
+                while (r.next()) { count++; assertEquals(r.getString(1).equals(cached) ? "append" : "compacted", r.getString("mode")); assertEquals(1, r.getInt("partitions"));
                     assertNull(r.getObject("cached_rows")); assertNull(r.getObject("cached_bytes")); }
                 assertEquals(2, count);
             }
-            assertEquals(List.of("listTopics"), calls); calls.clear();
-            int listings = assertShowPatterns(s, cached, uncached, filtered, false);
-            assertEquals(Collections.nCopies(listings, "listTopics"), calls); calls.clear();
+            holdDescriptions.set(false); s.setQueryTimeout(0);
+            assertEquals(List.of("listTopics", "describeTopics", "describeConfigs"), calls); calls.clear();
+            assertEquals(List.of(Set.of(cached, uncached)), configBatches);
+            assertEquals(configBatches, topicBatches); configBatches.clear(); topicBatches.clear();
+            var expectedCalls = assertShowPatterns(s, cached, uncached, filtered, false);
+            assertEquals(expectedCalls, calls); calls.clear();
+            for (var batch : configBatches) assertFalse(batch.contains(filtered), "filters and patterns precede lookup");
+            assertEquals(configBatches, topicBatches);
+            // §8.7: lookup failure is a warning and NULLs, not failure of SHOW; denied configs retain partitions.
+            for (String fault : List.of("timeout", "denied")) {
+                lookupFailure.set(fault);
+                try (var logs = LogCapture.capture(); var r = s.executeQuery("SHOW TABLES " + uncached)) {
+                    assertTrue(r.next()); assertNull(r.getObject("mode")); assertNull(r.getObject("cached_rows"));
+                    if (fault.equals("denied")) assertEquals(1, r.getInt("partitions")); else assertNull(r.getObject("partitions"));
+                    assertFalse(r.next()); assertNotNull(s.getWarnings());
+                    assertTrue(logs.lines().stream().anyMatch(line -> line.startsWith("WARN ") && line.contains(uncached)));
+                }
+                try (var r = c.getMetaData().getTables(null, null, uncached, null)) {
+                    assertTrue(r.next()); assertEquals(fault.equals("denied") ? "1 partitions" : "", r.getString("REMARKS"));
+                    assertNotNull(c.getWarnings()); c.clearWarnings(); assertNull(c.getWarnings());
+                }
+            }
+            lookupFailure.set(""); calls.clear();
+            var forced = new Properties(); forced.putAll(p);
+            forced.setProperty("cache.path", dir.resolve("forced.db").toString()); forced.setProperty("topic." + uncached + ".mode", "append");
+            try (var other = DriverManager.getConnection(URL, forced); var statement = other.createStatement()) {
+                for (String fault : List.of("", "denied")) {
+                    lookupFailure.set(fault);
+                    try (var r = statement.executeQuery("SHOW TABLES " + uncached)) {
+                        assertTrue(r.next()); assertEquals("append", r.getString("mode")); assertEquals(1, r.getInt("partitions"));
+                        assertNull(r.getObject("cached_rows")); assertNull(r.getObject("cached_bytes"));
+                    }
+                }
+            }
+            lookupFailure.set(""); calls.clear();
             try (var r = s.executeQuery("DESCRIBE " + StorageDdl.quote(uncached))) {
                 var names = new ArrayList<String>(); while (r.next()) names.add(r.getString("column_name"));
                 assertTrue(names.containsAll(List.of("_partition", "_offset", "_headers"))); assertFalse(names.contains("n"));
@@ -400,9 +619,14 @@ class JdbcIT {
                 boolean found = false; while (r.next()) if (r.getString(1).equals("n")) { found = true; assertEquals("BIGINT", r.getString(2)); }
                 assertTrue(found);
             }
+            try (var r = s.executeQuery("SELECT * FROM " + StorageDdl.quote(uncached))) { assertFalse(r.next()); }
+            calls.clear();
+            try (var r = s.executeQuery("SHOW TABLES")) { while (r.next()) assertNotNull(r.getObject("mode")); }
+            assertEquals(List.of("listTopics"), calls, "all cached: no description/config lookup");
             s.setMaxRows(1);
             try (var r = s.executeQuery("SHOW TABLES")) { assertTrue(r.next()); assertFalse(r.next(), "maxRows also applies to cache statement results"); }
             s.setMaxRows(0);
+            s.execute("DROP TABLE " + StorageDdl.quote(uncached));
             adminField.set(clients.clients(), original);
             // §12.3: cancel also covers SHOW's potentially long SQLite row/page counting.
             var counting = new CountDownLatch(1); var release = new CountDownLatch(1);
@@ -435,7 +659,7 @@ class JdbcIT {
 
     /** PLAN §8.7: SHOW shares SYNC's quoted, case-sensitive GLOB patterns, with OR semantics;
      * no match is empty, filters apply, and offline lists only cached topics. */
-    private static int assertShowPatterns(Statement statement, String cached, String uncached, String filtered,
+    private static List<String> assertShowPatterns(Statement statement, String cached, String uncached, String filtered,
                                           boolean offline) throws SQLException {
         Set<String> all = offline ? Set.of(cached) : Set.of(cached, uncached);
         var cases = Map.ofEntries(
@@ -449,14 +673,17 @@ class JdbcIT {
                 Map.entry("no-such-" + cached, Set.<String>of()),
                 Map.entry(filtered, Set.<String>of()),
                 Map.entry(uncached, offline ? Set.<String>of() : Set.of(uncached)));
+        var expected = new ArrayList<String>();
         for (var test : cases.entrySet()) {
+            expected.add("listTopics");
+            if (!offline && !test.getValue().isEmpty()) expected.addAll(List.of("describeTopics", "describeConfigs"));
             try (var rows = statement.executeQuery("SHOW TABLES " + test.getKey())) {
                 var names = new ArrayList<String>(); while (rows.next()) names.add(rows.getString("table_name"));
                 assertEquals(test.getValue(), new HashSet<>(names), test.getKey());
                 assertEquals(test.getValue().size(), names.size(), "patterns must not duplicate rows");
             }
         }
-        return cases.size();
+        return expected;
     }
 
     private static void assertClientInfo(Connection connection, Properties settings, boolean offline) throws Exception {
@@ -2709,18 +2936,18 @@ class JdbcIT {
                     var names = new TreeSet<String>();
                     while (r.next()) {
                         names.add(r.getString("TABLE_NAME")); assertEquals("TABLE", r.getString("TABLE_TYPE"));
-                        assertEquals("", r.getString("REMARKS"));
+                        assertEquals(r.getString("TABLE_NAME").equals(append) ? "append, 2 partitions" : "compacted, 1 partitions", r.getString("REMARKS"));
                     }
                     assertEquals(Set.of(append, compact), names);
                 }
-                assertEquals(List.of("listTopics"), calls); calls.clear(); forbidKafka.set(true);
+                assertEquals(List.of("listTopics", "describeTopics", "describeConfigs"), calls); calls.clear(); forbidKafka.set(true);
                 try (var r = metadata.getColumns(null, null, append, "%")) { assertEquals(fixed, columnNames(r)); }
                 assertTrue(calls.isEmpty()); forbidKafka.set(false);
                 try (var r = metadata.getTables(null, null, "%", null)) {
                     var names = new TreeSet<String>(); while (r.next()) names.add(r.getString("TABLE_NAME"));
                     assertEquals(Set.of(append, compact), names, "include/exclude filters and hidden internal tables");
                 }
-                assertEquals(before, cacheTables(control)); assertEquals(List.of("listTopics"), calls); calls.clear(); assertEquals(0, registryRequests.get());
+                assertEquals(before, cacheTables(control)); assertEquals(List.of("listTopics", "describeTopics", "describeConfigs"), calls); calls.clear(); assertEquals(0, registryRequests.get());
                 metadataNamesAndRefresh(metadata, c, control, clients.clients(), calls, forbidKafka, base, fixed);
                 forbidKafka.set(false);
                 for (String topic : List.of(append, compact)) {
@@ -2809,7 +3036,7 @@ class JdbcIT {
                     try (var r = other.getMetaData().getTables(null, "missing", "%", null)) { assertFalse(r.next()); }
                     try (var r = other.getMetaData().getTables(null, null, "%", new String[] {"VIEW"})) { assertFalse(r.next()); }
                     var detached = other.getMetaData().getTables(null, null, "%", null);
-                    other.close(); assertTrue(detached.isClosed()); detached.close(); assertEquals(Collections.nCopies(4, "listTopics"), calls);
+                    other.close(); assertTrue(detached.isClosed()); detached.close(); assertEquals(List.of("listTopics", "listTopics", "listTopics", "listTopics", "describeTopics", "describeConfigs"), calls);
                 } finally { other.close(); }
             } finally { adminField.set(clients.clients(), original); }
         } finally { registry.stop(0); }
@@ -2843,7 +3070,7 @@ class JdbcIT {
         var before = cacheTables(control);
         var names = new TreeSet<String>();
         try (var rows = metadata.getTables(null, null, "%", null)) { while (rows.next()) names.add(rows.getString("TABLE_NAME")); }
-        assertEquals(List.of("listTopics"), calls); calls.clear(); forbidKafka.set(true);
+        assertEquals(List.of("listTopics", "describeTopics", "describeConfigs"), calls); calls.clear(); forbidKafka.set(true);
         assertEquals(7, names.size()); assertEquals(7, names.stream().map(n -> n.toLowerCase(Locale.ROOT)).distinct().count());
         try (var columns = metadata.getColumns(null, null, "%", null)) {
             var byTable = new TreeMap<String, List<String>>();
@@ -2915,11 +3142,12 @@ class JdbcIT {
                     var refreshed = new HashSet<String>(); while (rows.next()) refreshed.add(rows.getString("TABLE_NAME"));
                     assertTrue(refreshed.contains(added)); assertFalse(refreshed.contains(deleted));
                 }
-                assertEquals(List.of("listTopics"), calls); calls.clear(); forbidKafka.set(true);
+                assertEquals(List.of("listTopics", "describeTopics", "describeConfigs"), calls); calls.clear(); forbidKafka.set(true);
                 try (var rows = metadata.getColumns(null, null, added, null)) { assertEquals(fixed, columnNames(rows)); }
-                release.countDown();
+                forbidKafka.set(false); release.countDown();
                 var oldNames = older.get(10, TimeUnit.SECONDS);
                 assertTrue(oldNames.contains(deleted)); assertFalse(oldNames.contains(added), "getTables returns its own Kafka snapshot");
+                assertEquals(List.of("describeTopics", "describeConfigs"), calls); calls.clear(); forbidKafka.set(true);
                 try (var rows = metadata.getColumns(null, null, added, null)) {
                     assertEquals(fixed, columnNames(rows), "an old reply cannot replace the newer published list");
                 }

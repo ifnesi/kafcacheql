@@ -142,6 +142,12 @@ public final class CacheContext {
             return clients == null ? Map.of() : clients.clients().topicModes(names, config);
         }
 
+        public Map<String, KafkaClients.TopicMetadata> topicMetadata(Set<String> names, Execution execution,
+                java.util.function.Consumer<SQLWarning> warnings) throws SQLException {
+            ensureOpen();
+            return clients == null ? Map.of() : clients.clients().topicMetadata(names, config, execution, warnings);
+        }
+
         /** Resolve SQL names without fetching records. Include/exclude patterns affect metadata only. */
         public TopicRegistry.ResolvedTable resolveTable(String name, Execution execution) throws SQLException {
             execution.check();
@@ -232,13 +238,26 @@ public final class CacheContext {
         public Map<Integer, Long> newestTimestamps(SyncPlan plan, Execution execution) throws SQLException {
             return read(execution, reader -> {
                 validate(reader, plan, plan.generation().orElseThrow());
-                var times = new TreeMap<Integer, Long>();
-                try (var s = reader.createStatement(); var rows = s.executeQuery("SELECT _partition,max(_timestamp) FROM "
-                        + StorageDdl.quote(StorageDdl.tableName(plan.generation().orElseThrow())) + " GROUP BY _partition")) {
-                    while (rows.next()) times.put(rows.getInt(1), rows.getLong(2));
-                }
-                return times;
+                return newestTimestamps(reader, plan.generation().orElseThrow());
             });
+        }
+
+        /** Read from the caller's snapshot, shared by offline windows and SHOW LAG. */
+        public static Map<Integer, Long> newestTimestamps(Connection reader, long generation) throws SQLException {
+            var times = new TreeMap<Integer, Long>();
+            try (var s = reader.createStatement(); var rows = s.executeQuery("SELECT _partition,max(_timestamp) FROM "
+                    + StorageDdl.quote(StorageDdl.tableName(generation)) + " GROUP BY _partition")) {
+                while (rows.next()) {
+                    long timestamp = rows.getLong(2);
+                    if (!rows.wasNull()) times.put(rows.getInt(1), timestamp);
+                }
+            }
+            return times;
+        }
+
+        public KafkaClients.LagOffsets lagOffsets(Map<String, Map<Integer, Long>> cached, Execution execution) throws SQLException {
+            ensureOpen();
+            return clients.clients().lagOffsets(cached, execution);
         }
 
         /** The sync fast path and the pipeline's final reader use the same generation/range check. */

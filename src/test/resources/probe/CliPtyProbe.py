@@ -143,6 +143,64 @@ if mode == ['pipe']:
     piped()
     sys.exit(0)
 
+def printing():
+    # §14.1: Ctrl-C stops even rows already buffered by table mode, in every output mode.
+    s = Session()
+    try:
+        for output_mode, shape in [(m, shape) for m in ['table', 'line', 'json']
+                                   for shape in ['wide', 'rows']] + [('table', 'padding')]:
+            s.send('mode ' + output_mode + '\n')
+            s.read('kafcacheql> ')
+            # The source is a real cached Kafka record; expanding it makes ~100 MB of output.
+            # Let the PTY back up so this tests printing, not cancellation during SQLite evaluation.
+            query = ('WITH RECURSIVE x(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM x WHERE n<100000) '
+                     + 'SELECT \'PRINTING-\' || printf(\'%01024d\', x.n) AS payload FROM "' + topic + '" CROSS JOIN x;')
+            if shape != 'rows':
+                # §14.1: even a single final 1-MiB cell (and table padding) is interruptible.
+                query = 'SELECT \'WIDE-\' || printf(\'%01048576d\',1) AS payload FROM "' + topic + '";'
+            s.send(query + '\n')
+            s.read(';\n')
+            s.read('payload' if shape == 'padding' else 'WIDE-' if shape == 'wide' else 'PRINTING-', timeout=30)
+            s.pending = ''
+            time.sleep(.2)
+            started = time.monotonic()
+            s.send('\x03')
+            # Keep backpressure while the JVM's OS-signal handler starts. Count every queued byte
+            # below, without racing handler startup by unblocking stdout at full pipe speed.
+            time.sleep(.05)
+            count = 0
+            output = ''
+            # 64 KiB allows the PTY's queued bytes, a Jackson buffer and one 1-KiB chunk already
+            # being written. It cannot hide continued row printing (the remaining result is ~100 MB).
+            while 'kafcacheql> ' not in output:
+                remaining = 1.5 - (time.monotonic() - started)
+                assert remaining > 0 and select.select([s.fd], [], [], remaining)[0], (output_mode, 'prompt delayed', count)
+                data = os.read(s.fd, 65536)
+                assert data, 'CLI closed while cancelling output'
+                count += len(data)
+                assert count <= 65536, (output_mode, 'kept printing after Ctrl-C', count)
+                output += data.decode(errors='replace').replace('\r', '')
+            elapsed = time.monotonic() - started
+            assert 'ERROR: Query cancelled.' in output, (output_mode, output[-1000:])
+            print(f'{output_mode}/{shape}: Ctrl-C prompt in {elapsed:.3f}s, {count} bytes after signal', flush=True)
+            # Closing the cancelled result must leave the same connection usable.
+            s.send('SELECT 42 AS alive;\n')
+            followup = s.read('kafcacheql> ')
+            expected = {'table': 'alive\n-----\n42   \n', 'line': 'alive: 42\n', 'json': '[{"alive":42}]\n'}
+            assert followup == 'SELECT 42 AS alive;\n' + expected[output_mode], followup
+        s.send('mode json\n')
+        s.read('kafcacheql> ')
+        s.send('SELECT 42 AS after_print_cancel;\n')
+        s.read('[{"after_print_cancel":42}]'); s.read('kafcacheql> ')
+        s.send('quit\n'); s.finish(1)
+        print('PTY checks passed')
+    finally:
+        s.close()
+
+if mode == ['printing']:
+    printing()
+    sys.exit(0)
+
 s = None
 try:
     s = Session()
@@ -154,9 +212,42 @@ try:
         assert time.monotonic() < end, 'parent creates the later topic'
         time.sleep(.05)
     # §14.1: only statement starters at the first word, even with a matching shop-* topic.
-    s.send('sho\tno-match-*;\n')
-    output = s.read('[]'); s.read('kafcacheql> ')
-    assert 'SHOW TABLES' in output and 'shop-' + topic not in output, output
+    s.send('sho\t\t')
+    listing = s.candidates(['SHOW TABLES', 'SHOW LAG'])
+    assert 'shop-' + topic not in listing and 'SELECT' not in listing, listing
+    s.send('\x03'); s.read('kafcacheql> ')
+    s.send('show T\tno-match-*;\n')
+    s.read('[]'); s.read('kafcacheql> ')
+    # §14.1: after SHOW only TABLES and LAG, and after DESCRIBE only topics.
+    s.send('show \t\t')
+    listing = s.candidates(['TABLES', 'LAG'])
+    assert 'SELECT' not in listing and 'shop-' + topic not in listing, listing
+    s.send('\x03'); s.read('kafcacheql> ')
+    s.send('show L\tno-match-*;\n')
+    s.read('[]'); s.read('kafcacheql> ')
+    s.send('DESCRIBE sh\t')
+    listing = s.read('"shop-' + topic + '"')
+    while s.collect(.2): pass
+    listing += s.pending; s.pending = ''
+    assert 'SHOW TABLES' not in listing and 'SELECT' not in listing, listing
+    s.send('\x03'); s.read('kafcacheql> ')
+    s.send('DROP \t')
+    listing = s.read('TABLE ')
+    while s.collect(.2): pass
+    listing += s.pending; s.pending = ''
+    assert 'WHERE' not in listing and topic not in listing, listing
+    s.send('\x03'); s.read('kafcacheql> ')
+    for prefix in ['DESCRIBE ', 'SELECT * FROM ', 'SELECT * FROM x JOIN ', 'SYNC ',
+                   'DROP TABLE ', 'SHOW TABLES ', 'SYNC ' + topic + ',', 'SHOW TABLES ' + topic + ',',
+                   'SYNC SHOW,', 'SHOW TABLES DROP,', 'SHOW LAG ']:
+        s.send(prefix + '\t\t')
+        listing = s.candidates([topic + '-north-a', topic + '-north-b'])
+        assert 'WHERE' not in listing and 'HAVING' not in listing and 'ORDER BY' not in listing, listing
+        if prefix == 'SHOW LAG ': assert 'BY PARTITION' in listing, listing
+        if prefix == 'SYNC SHOW,': assert 'TABLES' not in listing, listing
+        if prefix == 'SHOW TABLES DROP,': assert not re.search(r'\bTABLE\b', listing), listing
+        # A fresh prompt also clears JLine's displayed list between identical candidate sets.
+        s.send('\x03'); s.read('kafcacheql> ')
     s.send('sElEc\t2718 AS completion;\n')
     s.read('[{"completion":2718}]'); s.read('kafcacheql> ')
     s.send('SELECT count(*) AS n FROM ' + topic + '-s\t;\n')
@@ -214,20 +305,21 @@ try:
     # §14.1 Help: exact session help, with or without a semicolon, only at an empty SQL buffer.
     help_text = """Statements end with ';' at the end of a line. Quote names that contain '-' or '.'.
 
-  SELECT ... ;                  Query topics as tables; fetches what the query needs first
-  SHOW TABLES [<pattern>, ...]; Topics, with cached rows and bytes
-  DESCRIBE "<table>";           A table's columns and types
-  SYNC [<pattern>, ...];        Fetch everything new: cached topics, or names with * and ?
-  DROP TABLE "<table>";         Remove a topic from the local cache; Kafka is unchanged
+  SELECT ... ;                   Query topics as tables; fetches what the query needs first
+  SHOW TABLES [<pattern>, ...];  Topics, with cached rows and bytes
+  SHOW LAG [<pattern>, ...];     Cached offsets behind Kafka
+  DESCRIBE "<table>";            A table's columns and types
+  SYNC [<pattern>, ...];         Fetch everything new: cached topics, or names with * and ?
+  DROP TABLE "<table>";          Remove a topic from the local cache; Kafka is unchanged
 
-  help                          This list (no ';' needed)
-  mode [table|line|json]        Show or change how results print
-  quit, exit                    Leave (or Ctrl-D)
-  Ctrl-C                        Cancel the running statement
-  TAB                           Complete keywords, topics and modes
-  Up and down arrows            Earlier statements
-  Ctrl-R                        Search earlier statements
-  Ctrl-A, Ctrl-E                Start, end of the line
+  help                           This list (no ';' needed)
+  mode [table|line|json]         Show or change how results print
+  quit, exit                     Leave (or Ctrl-D)
+  Ctrl-C                         Cancel the running statement
+  TAB                            Complete keywords, topics and modes
+  Up and down arrows             Earlier statements
+  Ctrl-R                         Search earlier statements
+  Ctrl-A, Ctrl-E                 Start, end of the line
 
 Docs: https://github.com/ifnesi/kafcacheql/blob/main/docs/cli.md
 """

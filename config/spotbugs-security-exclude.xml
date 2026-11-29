@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <FindBugsFilter>
-  <!-- Reviewed findings only: exact patterns, classes and method signatures; new locations remain checked. -->
+  <!-- Reviewed findings only: patterns, classes and method signatures (lambda families tolerate compiler renumbering); new methods remain checked. -->
   <!-- Case-insensitive comparison of fixed ASCII words and topic names, not an authentication or authorization boundary. -->
   <Match>
     <Bug pattern="IMPROPER_UNICODE" />
@@ -11,7 +11,7 @@
   <Match>
     <Bug pattern="SQL_INJECTION_JDBC,SQL_NONCONSTANT_STRING_PASSED_TO_EXECUTE" />
     <Class name="io.github.ifnesi.kafcacheql.cache.CacheStore" />
-    <Method name="lambda$initialiseOrCheck$3" params="java.sql.Connection,java.nio.file.Path,java.util.Optional" returns="java.lang.String" />
+    <Method name="~lambda\$initialiseOrCheck\$.*" params="java.sql.Connection,java.nio.file.Path,java.util.Optional" returns="java.lang.String" />
   </Match>
   <!-- Only internal SQL names are generated ($t<id>, $topics and other cache objects), quoted with StorageDdl.quote(); values use bound parameters. User SQL is intentional and reaches a query_only reader after SELECT/WITH and cache-statement validation. -->
   <Match>
@@ -121,29 +121,23 @@
     <Class name="io.github.ifnesi.kafcacheql.driver.Jdbc$MetadataHandler" />
     <Method name="invoke" params="java.lang.reflect.Method,java.lang.Object[]" returns="java.lang.Object" />
   </Match>
-  <!-- Case-insensitive comparison of fixed ASCII words and topic names, not an authentication or authorization boundary. -->
+  <!-- Case-insensitive lookup of view names, not an authentication or authorization decision. -->
   <Match>
     <Bug pattern="IMPROPER_UNICODE" />
     <Class name="io.github.ifnesi.kafcacheql.driver.Jdbc$MetadataHandler" />
-    <Method name="lambda$describe$11" params="java.lang.String,java.lang.String" returns="boolean" />
+    <Method name="~lambda\$describe\$.*" params="java.lang.String,java.lang.String" returns="boolean" />
   </Match>
   <!-- Case-insensitive comparison of fixed ASCII words and topic names, not an authentication or authorization boundary. -->
   <Match>
     <Bug pattern="IMPROPER_UNICODE" />
     <Class name="io.github.ifnesi.kafcacheql.driver.Jdbc$MetadataHandler" />
-    <Method name="lambda$primaryKeys$2" params="java.lang.String,java.util.Map$Entry" returns="boolean" />
+    <Method name="~lambda\$primaryKeys\$.*" params="java.lang.String,java.util.Map$Entry" returns="boolean" />
   </Match>
-  <!-- Case-insensitive comparison of fixed ASCII words and topic names, not an authentication or authorization boundary. -->
-  <Match>
-    <Bug pattern="IMPROPER_UNICODE" />
-    <Class name="io.github.ifnesi.kafcacheql.driver.Jdbc$MetadataHandler" />
-    <Method name="lambda$primaryKeys$4" params="java.lang.String,java.util.Map$Entry" returns="boolean" />
-  </Match>
-  <!-- Only internal SQL names are generated ($t<id>, $topics and other cache objects), quoted with StorageDdl.quote(); values use bound parameters. User SQL is intentional and reaches a query_only reader after SELECT/WITH and cache-statement validation. -->
+  <!-- Only counts rows in a quoted $t<generation> table generated from a long; dbstat uses a bound table-name value. -->
   <Match>
     <Bug pattern="SQL_INJECTION_JDBC,SQL_NONCONSTANT_STRING_PASSED_TO_EXECUTE" />
     <Class name="io.github.ifnesi.kafcacheql.driver.Jdbc$MetadataHandler" />
-    <Method name="lambda$showTables$10" params="java.util.Set,java.util.List,io.github.ifnesi.kafcacheql.sync.Execution,java.sql.Connection" returns="javax.sql.rowset.CachedRowSet" />
+    <Method name="~lambda\$showTables\$.*" params="java.util.Set,java.util.List,io.github.ifnesi.kafcacheql.sync.Execution,java.util.List,java.sql.Connection" returns="javax.sql.rowset.CachedRowSet" />
   </Match>
   <!-- Case-insensitive comparison of fixed ASCII words and topic names, not an authentication or authorization boundary. -->
   <Match>
@@ -191,7 +185,7 @@
   <Match>
     <Bug pattern="SQL_PREPARED_STATEMENT_GENERATED_FROM_NONCONSTANT_STRING" />
     <Class name="io.github.ifnesi.kafcacheql.sql.QueryPipeline" />
-    <Method name="lambda$open$8" params="io.github.ifnesi.kafcacheql.sql.Query,java.util.Map,io.github.ifnesi.kafcacheql.sql.QueryPipeline$Bindings,io.github.ifnesi.kafcacheql.sync.CacheContext$Lease,io.github.ifnesi.kafcacheql.sync.Execution,long,io.github.ifnesi.kafcacheql.sql.QueryPipeline$Hooks,int,long" returns="io.github.ifnesi.kafcacheql.sql.QueryPipeline$Cursor" />
+    <Method name="~lambda\$open\$.*" params="io.github.ifnesi.kafcacheql.sql.Query,java.util.Map,io.github.ifnesi.kafcacheql.sql.QueryPipeline$Bindings,io.github.ifnesi.kafcacheql.sync.CacheContext$Lease,io.github.ifnesi.kafcacheql.sync.Execution,long,io.github.ifnesi.kafcacheql.sql.QueryPipeline$Hooks,int,long" returns="io.github.ifnesi.kafcacheql.sql.QueryPipeline$Cursor" />
   </Match>
   <!-- Only internal SQL names are generated ($t<id>, $topics and other cache objects), quoted with StorageDdl.quote(); values use bound parameters. User SQL is intentional and reaches a query_only reader after SELECT/WITH and cache-statement validation. -->
   <Match>
@@ -221,19 +215,19 @@
   <Match>
     <Bug pattern="SQL_INJECTION_JDBC,SQL_PREPARED_STATEMENT_GENERATED_FROM_NONCONSTANT_STRING" />
     <Class name="io.github.ifnesi.kafcacheql.sql.WindowPlanner" />
-    <Method name="lambda$extendTail$0" params="io.github.ifnesi.kafcacheql.sync.SyncPlan,long,long,java.sql.Connection" returns="io.github.ifnesi.kafcacheql.sync.SyncPlan" />
+    <Method name="~lambda\$extendTail\$.*" params="io.github.ifnesi.kafcacheql.sync.SyncPlan,long,long,java.sql.Connection" returns="io.github.ifnesi.kafcacheql.sync.SyncPlan" />
   </Match>
-  <!-- Only internal SQL names are generated ($t<id>, $topics and other cache objects), quoted with StorageDdl.quote(); values use bound parameters. User SQL is intentional and reaches a query_only reader after SELECT/WITH and cache-statement validation. -->
+  <!-- Only reads timestamps from a quoted $t<generation> table generated from a long; no user SQL or values are concatenated. -->
   <Match>
     <Bug pattern="SQL_INJECTION_JDBC,SQL_NONCONSTANT_STRING_PASSED_TO_EXECUTE" />
     <Class name="io.github.ifnesi.kafcacheql.sync.CacheContext$Lease" />
-    <Method name="lambda$newestTimestamps$13" params="io.github.ifnesi.kafcacheql.sync.SyncPlan,java.sql.Connection" returns="java.util.TreeMap" />
+    <Method name="newestTimestamps" params="java.sql.Connection,long" returns="java.util.Map" />
   </Match>
   <!-- Only internal SQL names are generated ($t<id>, $topics and other cache objects), quoted with StorageDdl.quote(); values use bound parameters. User SQL is intentional and reaches a query_only reader after SELECT/WITH and cache-statement validation. -->
   <Match>
     <Bug pattern="SQL_INJECTION_JDBC,SQL_PREPARED_STATEMENT_GENERATED_FROM_NONCONSTANT_STRING" />
     <Class name="io.github.ifnesi.kafcacheql.sync.CacheContext$Lease" />
-    <Method name="lambda$offsetsForTimes$12" params="io.github.ifnesi.kafcacheql.sync.SyncPlan,long,java.sql.Connection" returns="java.util.TreeMap" />
+    <Method name="~lambda\$offsetsForTimes\$.*" params="io.github.ifnesi.kafcacheql.sync.SyncPlan,long,java.sql.Connection" returns="java.util.TreeMap" />
   </Match>
   <!-- Only internal SQL names are generated ($t<id>, $topics and other cache objects), quoted with StorageDdl.quote(); values use bound parameters. User SQL is intentional and reaches a query_only reader after SELECT/WITH and cache-statement validation. -->
   <Match>

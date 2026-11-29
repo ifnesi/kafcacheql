@@ -29,24 +29,37 @@ public final class Main {
     private static final String HELP = """
             Statements end with ';' at the end of a line. Quote names that contain '-' or '.'.
 
-              SELECT ... ;                  Query topics as tables; fetches what the query needs first
-              SHOW TABLES [<pattern>, ...]; Topics, with cached rows and bytes
-              DESCRIBE "<table>";           A table's columns and types
-              SYNC [<pattern>, ...];        Fetch everything new: cached topics, or names with * and ?
-              DROP TABLE "<table>";         Remove a topic from the local cache; Kafka is unchanged
+              SELECT ... ;                   Query topics as tables; fetches what the query needs first
+              SHOW TABLES [<pattern>, ...];  Topics, with cached rows and bytes
+              SHOW LAG [<pattern>, ...];     Cached offsets behind Kafka
+              DESCRIBE "<table>";            A table's columns and types
+              SYNC [<pattern>, ...];         Fetch everything new: cached topics, or names with * and ?
+              DROP TABLE "<table>";          Remove a topic from the local cache; Kafka is unchanged
 
-              help                          This list (no ';' needed)
-              mode [table|line|json]        Show or change how results print
-              quit, exit                    Leave (or Ctrl-D)
-              Ctrl-C                        Cancel the running statement
-              TAB                           Complete keywords, topics and modes
-              Up and down arrows            Earlier statements
-              Ctrl-R                        Search earlier statements
-              Ctrl-A, Ctrl-E                Start, end of the line
+              help                           This list (no ';' needed)
+              mode [table|line|json]         Show or change how results print
+              quit, exit                     Leave (or Ctrl-D)
+              Ctrl-C                         Cancel the running statement
+              TAB                            Complete keywords, topics and modes
+              Up and down arrows             Earlier statements
+              Ctrl-R                         Search earlier statements
+              Ctrl-A, Ctrl-E                 Start, end of the line
 
             Docs: https://github.com/ifnesi/kafcacheql/blob/main/docs/cli.md
             """;
-    private volatile Statement running;
+    private static final class Running {
+        private final Statement statement;
+        private volatile boolean cancelled;
+
+        Running(Statement statement) { this.statement = statement; }
+
+        void cancel() throws SQLException {
+            cancelled = true;
+            statement.cancel();
+        }
+    }
+
+    private volatile Running running;
     private boolean failed;
     private boolean session;
     private Mode mode;
@@ -110,10 +123,11 @@ public final class Main {
 
     private boolean execute(Connection connection, String sql) {
         try (Statement statement = connection.createStatement()) {
-            running = statement;
+            var active = new Running(statement);
+            running = active;
             try {
                 if (statement.execute(sql)) {
-                    try (var rows = statement.getResultSet()) { results.print(rows, mode, session); }
+                    try (var rows = statement.getResultSet()) { results.print(rows, mode, session, () -> active.cancelled); }
                 }
             } finally {
                 // A late terminal signal must never cancel the next statement.
@@ -158,10 +172,10 @@ public final class Main {
         System.out.println("Cache: " + shown);
         System.out.println("Type help for commands, quit to leave.");
         var sql = new StringBuilder();
-        try (var completions = new Completions(connection, sql::isEmpty);
+        try (var completions = new Completions(connection, sql::toString);
              Terminal terminal = TerminalBuilder.builder().system(true).provider("jni").dumb(false).build()) {
             terminal.handle(Terminal.Signal.INT, signal -> {
-                Statement active = running;
+                Running active = running;
                 if (active != null) {
                     try { active.cancel(); }
                     catch (SQLException error) { error(error); }

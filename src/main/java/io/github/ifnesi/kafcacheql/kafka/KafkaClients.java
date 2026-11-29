@@ -1,6 +1,7 @@
 package io.github.ifnesi.kafcacheql.kafka;
 
 import static io.github.ifnesi.kafcacheql.config.ConfigErrors.sentence;
+import static io.github.ifnesi.kafcacheql.util.ControlCharacters.escape;
 
 import io.github.ifnesi.kafcacheql.config.DriverConfig;
 import io.github.ifnesi.kafcacheql.config.ConfigErrors;
@@ -9,6 +10,8 @@ import io.github.ifnesi.kafcacheql.config.DriverLoader;
 import io.github.ifnesi.kafcacheql.config.Secrets;
 import io.github.ifnesi.kafcacheql.sync.Execution;
 import java.sql.SQLException;
+import java.sql.SQLWarning;
+import java.util.function.Consumer;
 import java.time.Duration;
 import java.util.HashMap;
 import java.util.List;
@@ -22,7 +25,6 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Future;
 import java.util.stream.Collectors;
-import java.util.stream.IntStream;
 import org.apache.kafka.clients.CommonClientConfigs;
 import org.apache.kafka.clients.admin.Admin;
 import org.apache.kafka.clients.admin.AdminClientConfig;
@@ -316,6 +318,45 @@ public final class KafkaClients {
         return result;
     }
 
+    public record TopicMetadata(Mode mode, Integer partitions) {}
+
+    /** Only the selected, uncached topics: send both batches before waiting on either. */
+    public Map<String, TopicMetadata> topicMetadata(Set<String> topics, DriverConfig config, Execution execution,
+                                                   Consumer<SQLWarning> warnings) throws SQLException {
+        var result = new HashMap<String, TopicMetadata>();
+        if (topics.isEmpty()) return result;
+        Map<String, KafkaFuture<TopicDescription>> descriptions;
+        Map<String, KafkaFuture<Map<String, String>>> configs;
+        try {
+            descriptions = topicDescriptions(topics);
+            configs = topicConfigs(topics);
+        } catch (RuntimeException failure) {
+            metadataWarning(warnings, sql("Reading topic metadata", failure, settingsForErrors).getMessage());
+            return result;
+        }
+        for (String topic : topics) {
+            try {
+                var description = get(descriptions.get(topic), "Describing topic " + topic, settingsForErrors, execution);
+                var values = readTopicConfig(topic, configs.get(topic), execution);
+                if (values.isEmpty()) metadataWarning(warnings, "The configs of topic " + topic + " can't be read (no DescribeConfigs permission)");
+                result.put(topic, new TopicMetadata(TopicInfo.mode(topic, values, config).orElse(null), description.partitions().size()));
+            } catch (SQLException failure) {
+                if (execution != null) execution.check(); // Deadlines and cancellation still fail the statement.
+                if (Thread.currentThread().isInterrupted()) throw failure;
+                metadataWarning(warnings, failure.getMessage());
+            }
+        }
+        return result;
+    }
+
+    private static void metadataWarning(Consumer<SQLWarning> warnings, String message) {
+        warnings.accept(new SQLWarning(sentence(escape(message)), "01000"));
+    }
+
+    private Map<String, KafkaFuture<TopicDescription>> topicDescriptions(Set<String> topics) {
+        return admin.describeTopics(topics).topicNameValues();
+    }
+
     private Map<String, KafkaFuture<Map<String, String>>> topicConfigs(Set<String> topics) {
         var resources = topics.stream().map(topic -> new ConfigResource(ConfigResource.Type.TOPIC, topic)).toList();
         var result = new HashMap<String, KafkaFuture<Map<String, String>>>();
@@ -367,6 +408,44 @@ public final class KafkaClients {
         return new EndOffsets(out, capturedAt);
     }
 
+    public record LagOffsets(Map<String, Integer> partitions, Map<TopicPartition, Long> ends,
+                             Map<TopicPartition, Long> starts) {}
+
+    /** Describe current partitions alongside the known partitions' ends; batch any newly discovered offsets. */
+    public LagOffsets lagOffsets(Map<String, Map<Integer, Long>> cached, Execution execution) throws SQLException {
+        if (cached.isEmpty()) return new LagOffsets(Map.of(), Map.of(), Map.of());
+        try {
+            var descriptions = topicDescriptions(cached.keySet());
+            var query = new HashMap<TopicPartition, OffsetSpec>();
+            cached.forEach((topic, offsets) -> offsets.keySet().forEach(p -> query.put(new TopicPartition(topic, p), OffsetSpec.latest())));
+            var pendingEnds = requestOffsets(query);
+            var partitions = new TreeMap<String, Integer>();
+            var missing = new HashMap<TopicPartition, OffsetSpec>();
+            for (String topic : cached.keySet()) {
+                int count = get(descriptions.get(topic), "Describing topic " + topic, settingsForErrors, execution).partitions().size();
+                partitions.put(topic, count);
+                for (int p = 0; p < count; p++) if (!cached.get(topic).containsKey(p))
+                    missing.put(new TopicPartition(topic, p), OffsetSpec.earliest());
+            }
+            var pendingStarts = requestOffsets(missing);
+            var newEnds = new HashMap<TopicPartition, OffsetSpec>();
+            missing.keySet().forEach(tp -> newEnds.put(tp, OffsetSpec.latest()));
+            var pendingNewEnds = requestOffsets(newEnds);
+            var ends = offsetValues(pendingEnds, "Reading the end offsets", execution);
+            ends.putAll(offsetValues(pendingNewEnds, "Reading the end offsets", execution));
+            return new LagOffsets(partitions, ends, offsetValues(pendingStarts, "Reading the log start offsets", execution));
+        } catch (RuntimeException failure) {
+            throw sql("Reading topic offsets", failure, settingsForErrors);
+        }
+    }
+
+    private Map<TopicPartition, Long> offsetValues(KafkaFuture<Map<TopicPartition, ListOffsetsResult.ListOffsetsResultInfo>> pending,
+            String what, Execution execution) throws SQLException {
+        var offsets = new HashMap<TopicPartition, Long>();
+        get(pending, what, settingsForErrors, execution).forEach((tp, info) -> offsets.put(tp, info.offset()));
+        return offsets;
+    }
+
     /**
      * Per partition, the earliest offset whose timestamp is at or after {@code timestamp}; empty when no
      * record is that recent. A negative timestamp is never sent: ListOffsets reads -1, -2, -3 and so on as
@@ -394,13 +473,24 @@ public final class KafkaClients {
 
     private Map<Integer, ListOffsetsResult.ListOffsetsResultInfo> list(String topic, int partitions, OffsetSpec spec,
                                                                        String what, Execution execution) throws SQLException {
-        Map<TopicPartition, OffsetSpec> query = IntStream.range(0, partitions)
-                .mapToObj(p -> new TopicPartition(topic, p))
-                .collect(Collectors.toMap(tp -> tp, tp -> spec));
         Map<Integer, ListOffsetsResult.ListOffsetsResultInfo> out = new TreeMap<>();
-        get(admin.listOffsets(query, READ_COMMITTED).all(), what, settingsForErrors, execution)
+        list(Map.of(topic, partitions), spec, what, execution)
                 .forEach((tp, info) -> out.put(tp.partition(), info));
         return out;
+    }
+
+    private Map<TopicPartition, ListOffsetsResult.ListOffsetsResultInfo> list(Map<String, Integer> topics,
+            OffsetSpec spec, String what, Execution execution) throws SQLException {
+        if (topics.isEmpty()) return Map.of();
+        var query = new HashMap<TopicPartition, OffsetSpec>();
+        topics.forEach((topic, partitions) -> {
+            for (int p = 0; p < partitions; p++) query.put(new TopicPartition(topic, p), spec);
+        });
+        return get(requestOffsets(query), what, settingsForErrors, execution);
+    }
+
+    private KafkaFuture<Map<TopicPartition, ListOffsetsResult.ListOffsetsResultInfo>> requestOffsets(Map<TopicPartition, OffsetSpec> query) {
+        return query.isEmpty() ? KafkaFuture.completedFuture(Map.of()) : admin.listOffsets(query, READ_COMMITTED).all();
     }
 
     // ------------------------------------------------------------------ errors

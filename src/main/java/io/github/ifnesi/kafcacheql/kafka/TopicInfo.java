@@ -53,12 +53,14 @@ public record TopicInfo(
     }
 
     static Mode resolveMode(String name, Optional<Map<String, String>> brokerConfigs, DriverConfig config) throws SQLException {
-        var override = config.topic(name).mode();
-        if (brokerConfigs.isPresent()) {
-            Mode fromPolicy = brokerConfigs.get().getOrDefault(CLEANUP_POLICY, "delete").contains("compact") ? Mode.COMPACTED : Mode.APPEND;
-            return override.orElse(fromPolicy);
-        }
-        return override.orElseThrow(() -> ConfigErrors.problem("The configs of topic " + name
+        return mode(name, brokerConfigs, config).orElseThrow(() -> ConfigErrors.problem("The configs of topic " + name
                 + " can't be read (no DescribeConfigs permission): set topic." + name + ".mode to append or compacted"));
+    }
+
+    /** Metadata may report an unknown mode when configs are denied and no override was given. */
+    static Optional<Mode> mode(String name, Optional<Map<String, String>> brokerConfigs, DriverConfig config) {
+        var override = config.topic(name).mode();
+        if (override.isPresent()) return override;
+        return brokerConfigs.map(c -> c.getOrDefault(CLEANUP_POLICY, "delete").contains("compact") ? Mode.COMPACTED : Mode.APPEND);
     }
 }

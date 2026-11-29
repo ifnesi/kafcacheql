@@ -34,8 +34,8 @@ part goes beyond them.
 - `docs/configuration.md`: the settings file, the URL, Authentication, offline queries, cache lifecycle and
   sharing, cache security, per-topic settings, and the table of every driver setting with its default.
 - `docs/sql.md`: tables and columns, what a query reads (windows, bounds, tail queries), cache statements
-  (`SHOW TABLES`, `DESCRIBE`, `DROP TABLE`, `SYNC`, patterns), examples, type and table-name details, and
-  what SQL is refused.
+  (`SHOW TABLES`, `SHOW LAG`, `DESCRIBE`, `DROP TABLE`, `SYNC`, patterns), examples, type and table-name
+  details, and what SQL is refused.
 - `docs/cli.md`: the `kafcacheql` command line: statements, the interactive session, output modes, errors,
   exit status, keeping a cache warm with `SYNC`.
 - `docs/transforms.md`: dropping and masking fields and headers, masking, Java transforms, settings reference.

@@ -47,7 +47,7 @@ SHIPPED | 1
 ```
 
 Every statement the driver accepts works here, including the [cache statements](sql.md#cache-statements):
-`SHOW TABLES`, `DESCRIBE`, `DROP TABLE` and `SYNC`.
+`SHOW TABLES`, `SHOW LAG`, `DESCRIBE`, `DROP TABLE` and `SYNC`.
 
 ### Semicolons and quotes
 
@@ -58,8 +58,8 @@ Every statement the driver accepts works here, including the [cache statements](
 | `help`, `quit`, `exit` in the session | Nothing; they need no `;` |
 
 As in any SQL, a table name that contains `-` or `.` needs double quotes: `DESCRIBE "shop-orders"`, not
-`DESCRIBE shop-orders`, which fails with a syntax error that says so. `SYNC` and `SHOW TABLES` are the
-exceptions: they take topic names and patterns with or without quotes.
+`DESCRIBE shop-orders`, which fails with a syntax error that says so. `SYNC`, `SHOW TABLES` and `SHOW LAG` are
+the exceptions: they take topic names and patterns with or without quotes.
 
 To run a script, pass it on standard input. A statement ends with a `;` at the end of a line, so a `;` inside
 a line, such as in a quoted value, doesn't end it:
@@ -97,20 +97,21 @@ Type `help` for the statements and keys:
 kafcacheql> help
 Statements end with ';' at the end of a line. Quote names that contain '-' or '.'.
 
-  SELECT ... ;                  Query topics as tables; fetches what the query needs first
-  SHOW TABLES [<pattern>, ...]; Topics, with cached rows and bytes
-  DESCRIBE "<table>";           A table's columns and types
-  SYNC [<pattern>, ...];        Fetch everything new: cached topics, or names with * and ?
-  DROP TABLE "<table>";         Remove a topic from the local cache; Kafka is unchanged
+  SELECT ... ;                   Query topics as tables; fetches what the query needs first
+  SHOW TABLES [<pattern>, ...];  Topics, with cached rows and bytes
+  SHOW LAG [<pattern>, ...];     Cached offsets behind Kafka
+  DESCRIBE "<table>";            A table's columns and types
+  SYNC [<pattern>, ...];         Fetch everything new: cached topics, or names with * and ?
+  DROP TABLE "<table>";          Remove a topic from the local cache; Kafka is unchanged
 
-  help                          This list (no ';' needed)
-  mode [table|line|json]        Show or change how results print
-  quit, exit                    Leave (or Ctrl-D)
-  Ctrl-C                        Cancel the running statement
-  TAB                           Complete keywords, topics and modes
-  Up and down arrows            Earlier statements
-  Ctrl-R                        Search earlier statements
-  Ctrl-A, Ctrl-E                Start, end of the line
+  help                           This list (no ';' needed)
+  mode [table|line|json]         Show or change how results print
+  quit, exit                     Leave (or Ctrl-D)
+  Ctrl-C                         Cancel the running statement
+  TAB                            Complete keywords, topics and modes
+  Up and down arrows             Earlier statements
+  Ctrl-R                         Search earlier statements
+  Ctrl-A, Ctrl-E                 Start, end of the line
 
 Docs: https://github.com/ifnesi/kafcacheql/blob/main/docs/cli.md
 ```
@@ -176,7 +177,7 @@ Some errors you may see:
 
 ```text
 kafcacheql> SELEC * FROM "orders";
-ERROR: Unknown statement "SELEC": only SELECT, WITH ... SELECT, SHOW TABLES, DESCRIBE, DROP TABLE and SYNC are supported. Type help for the list.
+ERROR: Unknown statement "SELEC": only SELECT, WITH ... SELECT, SHOW TABLES, SHOW LAG, DESCRIBE, DROP TABLE and SYNC are supported. Type help for the list.
 kafcacheql> DESCRIBE shop-orders;
 ERROR: SQL syntax error at line 1, column 14: unexpected token '-'. Quote names that contain '-' or '.', such as "my-topic".
 kafcacheql> SYNC nope*;
@@ -218,8 +219,8 @@ topics the navigator lists, so a topic hidden by `topics.include` or `topics.exc
 names need no quotes here, even with `-` or `.`. A pattern that matches no topic fails the statement before
 anything is fetched, so a typo in a scheduled job shows up as an error.
 
-The same patterns filter `SHOW TABLES`, for example `SHOW TABLES shop-order*;`. There, a pattern that
-matches nothing just returns no rows.
+The same patterns filter `SHOW TABLES` and `SHOW LAG`, for example `SHOW TABLES shop-order*;`. There, a
+pattern that matches nothing just returns no rows.
 
 A systemd timer works the same way.
 
@@ -231,3 +232,5 @@ A systemd timer works the same way.
 - **Queries on cached records don't wait** for a running `SYNC`. A query that must fetch waits its turn, as
   behind any other sync.
 - `SYNC` fetches everything new, with no cap. See [SYNC or SELECT](sql.md#sync-or-select).
+- **Check that it keeps up** with `SHOW LAG`: a `lag` near 0 and a recent `newest_cached` after each run mean
+  the schedule is often enough. See [SHOW LAG](sql.md#show-lag).
