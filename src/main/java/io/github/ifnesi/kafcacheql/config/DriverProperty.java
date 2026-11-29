@@ -35,7 +35,7 @@ public enum DriverProperty {
             "Consumer client.id; the admin client gets <client.id>-admin."),
     SYNC_BATCH_RECORDS("sync.batch.records", "5000",
             "Records written per SQLite transaction while syncing."),
-    SYNC_FETCH_PARALLELISM("sync.fetch.parallelism", "4",
+    SYNC_FETCH_PARALLELISM("sync.fetch.parallelism", "8",
             "Maximum partitions fetched concurrently per sync; at least 1.");
 
     private final String key;

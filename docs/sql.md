@@ -15,8 +15,8 @@ topic's mode:
 - **Compacted:** the latest value per key per partition forms the current state. A tombstone removes that
   key's row. The same key can appear in several partitions.
 
-Kafka reads use `read_committed`. Use the table name shown in your tool's navigator; quote names containing
-dots or dashes, such as `"payments.v1"`.
+Kafka reads use `read_committed`; see [transactions](#transactions). Use the table name shown in your tool's
+navigator; quote names containing dots or dashes, such as `"payments.v1"`.
 
 ## Columns
 
@@ -76,6 +76,45 @@ A plain `LIMIT` limits returned rows, not the initial sync. A tail query, ordere
 literal limit and only optional partition conditions, can fetch the last records instead. Offsets are numbered
 per partition, so this does not mean the newest records by time. See [window details](#window-details) for the
 exact rules and optional time windows.
+
+### Transactions
+
+KafCacheQL always reads with Kafka's `isolation.level=read_committed`. The setting is fixed: setting it to
+another value is refused.
+
+- **Only committed records.** Records from aborted transactions, and from transactions still open, are never
+  read or cached. Records written without a transaction are read as usual. Kafka's transaction markers use
+  offsets of their own, so a topic's offsets can have gaps.
+- **An open transaction holds back what follows it.** Until it commits or aborts, nothing after its first
+  record in that partition can be read, ordinary records included: Kafka's *last stable offset* stops there.
+  A query or `SYNC` reads up to that point, so recent records can seem to be missing while a producer keeps a
+  transaction open. Kafka aborts a transaction that outlives the producer's `transaction.timeout.ms`, and
+  the held-back records become readable once the broker has processed that abort, which can take a few
+  seconds more.
+- **Compacted topics keep committed state.** An aborted update or tombstone never replaces or deletes a key.
+- **Not atomic across partitions or topics.** Each query reads one consistent snapshot of the cache, but its
+  records were fetched from each partition up to the point Kafka had reached for it. A transaction that wrote
+  to two partitions, of one topic or of two, can appear in one before the other.
+
+### Delivery guarantees
+
+What a query or `SYNC` fetches is stored without duplicates and without half-written batches. A
+[transform](transforms.md) can still drop a record on purpose, and in a compacted topic a newer record or a
+tombstone replaces or removes a key:
+
+- **No duplicates.** An append topic's rows are identified by partition and offset, so fetching the same
+  records twice, after a retry or by two programs whose queries overlap, never duplicates a row. In a
+  compacted topic, a key's row is replaced only by a record with a higher offset.
+- **No gaps and no half-written batches.** Each batch of records, and the note of which offsets it covered,
+  are saved in one SQLite transaction. A crash, a cancel or a lost connection keeps the whole batch or none of
+  it. The next query fetches the missing ranges it needs; `SYNC` resumes from the newest cached offset.
+- **Committed records only**, as described under [transactions](#transactions).
+- **No consumer group.** Nothing is committed to Kafka, so Kafka's offsets and the cached data can't disagree:
+  the cache holds both.
+
+This is not Kafka's exactly-once *processing*, which is about writing results back to Kafka: KafCacheQL never
+writes to Kafka. Records can also leave the cache later, on purpose: when Kafka's retention removes them,
+under `cache.max.bytes` or `cache.retention.hours`, with `DROP TABLE`, or when a topic is rebuilt.
 
 ## Cache statements
 

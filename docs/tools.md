@@ -53,3 +53,9 @@ schema-derived columns. For a new field not known yet, query `_value` or `SELECT
 
 Refresh updates the topic listing, not the records. Rerun a query to fetch newer data. See [SQL
 columns](sql.md#columns) and [what each JDBC call does](jdbc.md) for the details.
+
+**Large topics.** Double-clicking a table runs `SELECT *`, which reads the whole topic the first time, even
+though the tool shows only the first rows. On a large append topic, set a default window in the settings file
+first, for example `append.default.window=1h`: queries without an `_offset` or `_timestamp` condition then
+read only the last hour, capped at `append.default.window.max.records` per partition, and say so in a warning.
+Compacted topics are always read in full. See [window details](sql.md#window-details).

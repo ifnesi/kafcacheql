@@ -66,7 +66,7 @@ class DriverConfigTest {
         assertFalse(c.metadataShowInternal());
         assertEquals("kafcacheql", c.clientId());
         assertEquals(5_000, c.syncBatchRecords());
-        assertEquals(4, c.syncFetchParallelism());
+        assertEquals(8, c.syncFetchParallelism());
         assertEquals(Map.of(), c.topics());
         assertEquals(Map.of("bootstrap.servers", "localhost:9092"), c.clientSettings());
     }

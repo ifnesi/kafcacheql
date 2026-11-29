@@ -20,7 +20,8 @@ schema.registry.url=http://localhost:8081
 
 # Optional driver settings
 # cache.path=~/.kafcacheql/local.db
-# Opt in to a window; the default is all
+# For large topics: limit queries without an _offset or _timestamp condition to
+# the last hour (the default, all, reads the whole topic the first time)
 # append.default.window=1h
 # cache.max.bytes=2000000000
 ```
@@ -34,7 +35,7 @@ only.
 The JDBC URL selects the Kafka brokers and points to your settings file. Use this in your tool's connection
 setup, or pass it to JDBC from Java:
 
-```
+```text
 jdbc:kafcacheql://localhost:9092?config.file=~/.kafcacheql/local.properties
 ```
 
@@ -81,15 +82,16 @@ basic.auth.user.info=<SR_API_KEY>:<SR_API_SECRET>
 The `client.properties` file Confluent Cloud generates for Java clients uses these same names, so it works as
 `config.file` as it is. When the file sets `bootstrap.servers`, leave the URL's host list empty:
 
-```
+```text
 jdbc:kafcacheql://?config.file=~/.kafcacheql/cloud.properties
 ```
 
 Keep credentials out of the URL, which tools show and log: put them in `config.file` or the driver properties.
 
 The driver reads by offset without a consumer group: `group.id` is refused, and `enable.auto.commit` must
-remain `false`. Schema Registry's `use.latest.version` and `use.schema.id` are refused because each record
-must be decoded with the schema it names.
+remain `false`. `isolation.level` is fixed at `read_committed`, so only committed records are read; see
+[transactions](sql.md#transactions). Schema Registry's `use.latest.version` and `use.schema.id` are refused
+because each record must be decoded with the schema it names.
 
 Kafka's SASL mechanisms PLAIN and SCRAM, and TLS, are meant to work as in any Kafka client. Tested so far:
 SASL/PLAIN, and Confluent Cloud over SASL_SSL with a Schema Registry API key, as in the example above. OAuth
@@ -113,8 +115,11 @@ offline=true
 cache.path=~/.kafcacheql/local.db
 ```
 
-If the cache uses record transforms, keep the same transform settings, secret and any Java class in the
-offline connection. See [changing a transform](transforms.md#changing-a-transform).
+Keep the settings that shape the cache the same as the online connection's: `cache.max.bytes`,
+`cache.retention.hours`, each topic's `mode` and formats, and any record transforms, with the same secret and
+Java class. Otherwise the offline connection is refused while another program has the cache open. See
+[cache lifecycle and sharing](#cache-lifecycle-and-sharing) and [changing a
+transform](transforms.md#changing-a-transform).
 
 An offline connection shows each topic as it was cached. When a newer driver changes how records are stored,
 such as how headers appear in `_headers`, a topic cached by an older driver keeps its older form offline. Its
@@ -141,12 +146,21 @@ consistent view of the cache; SQLite writes run one at a time. Close result sets
 snapshot can hold back cleanup of SQLite's write-ahead log, the file recording recent writes, and increase
 disk usage. Deleting rows frees pages for reuse but does not shrink the main file.
 
-All users of a cache must agree on `cache.max.bytes`, `cache.retention.hours`, and each topic's `mode`,
-`key.format` and `value.format`, plus any [record transforms](transforms.md#changing-a-transform). In one Java
-process (JVM), connections must also use the same Kafka and Schema Registry client settings; incompatible
-connections are refused. Separate applications must keep
-settings that change the cached data aligned themselves. Query settings such as windows, how often to check
-Kafka, and listing filters may differ.
+All users of a cache must agree on the settings that shape it: `cache.max.bytes`, `cache.retention.hours`, and
+each topic's `mode`, `key.format` and `value.format`, plus any [record
+transforms](transforms.md#changing-a-transform), and use driver versions that store records the same way (in
+practice, the same version). A program whose settings differ is refused while another program has the cache
+open, with a message naming the settings that differ. When no other program has it open, new settings are
+accepted, and topics they affect are rebuilt. In one Java process (JVM), connections must also use the same
+Kafka and Schema Registry client settings. Query settings such as windows, how often to check Kafka, and
+listing filters may differ.
+
+To do this, the driver keeps a small file beside the cache, `<cache file>.users`, readable only by you. Leave
+it in place: it holds no setting values, only what is needed to compare them. Programs sharing a cache must
+run on the same machine, and containers must share the whole folder that holds the cache. Drivers older than
+0.3.0 don't take part, so close or upgrade them before sharing a cache with a newer one. Load the driver once
+per program: a second copy of it in the same program, such as the JAR added twice to one tool, is refused for
+a cache the first copy has open.
 
 If a newer driver refuses an old cache format, close all tools using it and delete that cache. The next online
 query rebuilds it from Kafka.
@@ -164,6 +178,27 @@ apply to records only: schemas from Schema Registry are cached unchanged.
 
 `topics.include` and `topics.exclude` filter navigator listings, `SHOW TABLES` and the topics `SYNC` reaches.
 They do not prevent queries or erase excluded topics from the cache.
+
+## Reading the cache from other programs
+
+Other programs can read the cache file directly with SQLite, for example Grafana's SQLite data source or
+Python's `sqlite3`, without the driver:
+
+```python
+import sqlite3
+cache = sqlite3.connect("file:/path/to/cache.db?mode=ro", uri=True)
+rows = cache.execute('SELECT status, count(*) FROM "orders" GROUP BY status').fetchall()
+```
+
+- **Read only.** Open the file with a read-only connection, `mode=ro` as above, and never write to it. Keep
+  its folder writable: SQLite needs a small shared-memory file (`-shm`) beside the cache even for readers.
+- **Same machine.** Run the reader where the driver runs, not over a network share, as for any program sharing
+  the cache.
+- **Views only.** Each topic is a view named after it, with the same columns as in your SQL tool. Tables whose
+  names start with `$` are internal, and the file's layout can change between versions.
+- **Only what is cached.** These programs never contact Kafka and don't fetch: they see what the driver has
+  stored, after any [record transforms](transforms.md). Keep it current with a scheduled `SYNC`
+  ([command line](cli.md#keep-a-cache-warm)).
 
 ## Per-topic settings
 
@@ -200,6 +235,6 @@ The complete property reference is below. Settings not supplied use these defaul
 | `metadata.show.internal` | `false` | List the cache's internal `$` tables too |
 | `client.id` | `kafcacheql` | Base client ID; the admin uses `<client.id>-admin`. Numeric suffixes avoid duplicate IDs within a JVM |
 | `sync.batch.records` | `5000` | Maximum records per SQLite transaction while syncing |
-| `sync.fetch.parallelism` | `4` | Maximum partitions fetched and decoded at once, each by its own consumer. SQLite writes remain sequential; Schema Registry is asked once per schema ID. `1` fetches one partition at a time |
+| `sync.fetch.parallelism` | `8` | Maximum partitions fetched and decoded at once, each by its own consumer. SQLite writes remain sequential; Schema Registry is asked once per schema ID. `1` fetches one partition at a time. There is no upper limit: for big topics on a remote cluster, try `16`. Each consumer opens its own connections to Kafka. |
 
 See [what a query reads](sql.md#what-a-query-reads) for bounds, default windows and tail queries.

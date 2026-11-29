@@ -17,6 +17,16 @@ consistent snapshot of the cached data; rerun it to fetch new records. This is n
 
 For experimentation, not recommended for production use.
 
+Join two topics as if they were tables, with no stream processor or database server:
+
+```sql
+SELECT c.region, count(*) AS orders, round(sum(o.total_cents) / 100.0, 2) AS revenue
+FROM "shop-orders" o
+JOIN "shop-customers" c ON o.customer_id = c.customer_id
+GROUP BY c.region
+ORDER BY revenue DESC;
+```
+
 ## How it works
 
 The driver runs inside your tool. Kafka holds the source data; SQLite stores the local copy and runs your SQL.
@@ -45,22 +55,34 @@ cache fails instead of returning an incomplete answer.
 
 No separate query service is needed. Schema Registry is used for records that name a schema. KafCacheQL never
 produces records or commits consumer offsets to Kafka. Besides SELECT, it accepts only a few [cache
-statements](docs/sql.md#cache-statements) that list, describe, sync or drop topics in the local cache. The cache is an
-unencrypted local copy; see [cache security](docs/configuration.md#cache-security). Optional
+statements](docs/sql.md#cache-statements) that list, describe, sync or drop topics in the local cache. The
+cache is an unencrypted local copy; see [cache security](docs/configuration.md#cache-security). Optional
 [record transforms](docs/transforms.md) drop or mask private fields before they reach that copy.
 
 ## Why KafCacheQL
 
-**Why not Flink SQL or ksqlDB?** Use them to build pipelines: continuous queries that run on a cluster and
-write results back to Kafka. Confluent Cloud's Flink can also answer one-off snapshot queries, through its own
-JDBC driver, on a Flink compute pool. KafCacheQL needs none of that:
+**Why not Flink SQL or ksqlDB?** They're stream-processing engines, built for continuous queries that run on
+a cluster and write results back to Kafka. Both can answer one-off queries too, ksqlDB with pull queries and
+Confluent Cloud's Flink through its own JDBC driver, but they need a server or a compute pool running.
+KafCacheQL needs none of that:
 
 - **Kafka 3.1+:** Confluent Cloud, Confluent Platform 7.1+, self-managed or on a laptop. See
   [supported authentication](docs/configuration.md#authentication).
-- **Nothing to deploy or pay for:** one JAR inside your SQL tool, and a properties file.
+- **Nothing extra to deploy:** one JAR inside your SQL tool, and a properties file. Reading from Kafka still
+  costs what any consumer's reads cost.
 - **A local cache:** a rerun fetches only new records, and cached topics stay queryable offline.
-- **Made for debugging:** a record that fails to decode stays a row, with the error and its raw bytes, next to
-  its partition, offset and headers.
+- **Made for debugging:** a record that fails to decode stays a row, with its error, partition and offset.
+  On topics without [transforms](docs/transforms.md), its raw bytes and headers stay too.
+
+How much the cache saves, for a 3-million-record topic on one machine with a local broker (single runs, not a
+benchmark; see the [measurements](docs/performance.md)):
+
+| Query | Time | Records fetched from Kafka |
+|---|---:|---:|
+| First query, empty cache | 18.9 s | 3,000,000 |
+| The same query again | 1.09 s | 0 |
+| Again, after 1,000 new records | 2.09 s | 1,000 |
+| Offline, without Kafka | 1.09 s | 0 |
 
 From a terminal: build the driver, start the [web-store demo](demo/README.md), then query its topics with the
 [command line](docs/cli.md):
@@ -115,6 +137,14 @@ curl -fL -o ~/.kafcacheql/kafcacheql-jdbc.jar \
   https://github.com/ifnesi/kafcacheql/releases/download/v0.2.0/kafcacheql-jdbc-0.2.0.jar
 ```
 
+To check the download, compare its SHA-256 hash with the one published with the release; the two must match
+(on macOS, use `shasum -a 256` instead of `sha256sum`):
+
+```sh
+sha256sum ~/.kafcacheql/kafcacheql-jdbc.jar
+curl -fsSL https://github.com/ifnesi/kafcacheql/releases/download/v0.2.0/kafcacheql-jdbc-0.2.0.jar.sha256
+```
+
 Saving it without the version keeps your tool's settings the same when you upgrade. Upgrading from 0.1.0?
 Its cache format is older: close your tools and delete the cache file, by default
 `~/.kafcacheql/<cluster-id>.db`; the next query fetches the data again.
@@ -144,8 +174,13 @@ GROUP BY status;
 ```
 
 The sample data returns two paid orders, one new order and one shipped order. Refresh the tool's navigator
-after this query to see the schema fields as columns. See [what a query reads](docs/sql.md#what-a-query-reads)
-before trying a larger topic.
+after this query to see the schema fields as columns.
+
+**Before you try a large topic:** a query with no `_offset` or `_timestamp` condition reads the whole topic
+the first time, even with `LIMIT 100`, and so does double-clicking a table in DBeaver. For append topics,
+limit what is fetched with a condition such as `WHERE _timestamp >= (unixepoch() - 900) * 1000`, a tail query
+for the last records, or a default window such as `append.default.window=1h` in the settings file. Compacted
+topics are always read to their full current state. See [what a query reads](docs/sql.md#what-a-query-reads).
 
 ## Go further
 
@@ -189,9 +224,10 @@ mvn verify -DskipITs        # unit tests only; no Docker needed
 Integration tests create uniquely named topics and may leave them behind. The stack's Kafka data lives in its
 containers: `docker compose down` discards it.
 
-Before a release, add the security checks: [OWASP Dependency-Check](https://owasp.org/www-project-dependency-check/)
-compares the libraries with known vulnerabilities, and [SpotBugs](https://spotbugs.github.io/) with
-[Find Security Bugs](https://find-sec-bugs.github.io/) reads the driver's own code:
+Before a release, add the security checks: [OWASP
+Dependency-Check](https://owasp.org/www-project-dependency-check/) compares the libraries with known
+vulnerabilities, and [SpotBugs](https://spotbugs.github.io/) with [Find Security
+Bugs](https://find-sec-bugs.github.io/) reads the driver's own code:
 
 ```sh
 mvn -Psecurity verify

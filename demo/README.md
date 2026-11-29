@@ -17,6 +17,26 @@ fetched records in a local SQLite cache, so later queries can reuse them. The de
 - **Record transforms:** drop private fields, hash join keys and headers, and derive an age band before
   caching.
 - **New records on demand:** rerun a query and it fetches only the records produced since the last run.
+- **Grafana and Jupyter on the same data:** a dashboard and a pandas notebook read KafCacheQL's cache file
+  directly, while a scheduled `SYNC` keeps it current.
+
+## How it fits together
+
+![Producer to Kafka; Zeppelin and the sync container go through the KafCacheQL driver and write the SQLite
+cache; Grafana and Jupyter read that file directly, read-only](../docs/imgs/demo-architecture.svg)
+
+- **Through the driver:** Zeppelin's notes and the `sync` container use the KafCacheQL JDBC driver. They fetch
+  missing records from Kafka, decode them, apply the [privacy transforms](#privacy-topics) and write them to
+  one SQLite cache file. The `sync` container runs the [command line](../docs/cli.md)'s `SYNC shop-*` every
+  minute, the way a cron job would: it waits a minute between runs.
+- **Directly, read-only:** Grafana and Jupyter open that cache file with SQLite itself, through a read-only
+  connection, and query its views: one per topic, named after it. **They never contact Kafka and never fetch
+  records themselves: they see only what is already cached**, so their data is as fresh as the last
+  successful `SYNC`. Private fields are already masked or dropped, because transforms run before anything is
+  cached.
+
+See [reading the cache from other programs](../docs/configuration.md#reading-the-cache-from-other-programs)
+for the rules this follows.
 
 ## The topics
 
@@ -45,8 +65,10 @@ The table describes the data in Kafka, before the [privacy transforms](#privacy-
 Times are epoch milliseconds; amounts are cents. A delivery is late when `delivered_at` is after
 `promised_at`.
 
-The demo reads a 15-minute **window** of append history: the range of recent events used by a query. Compacted
-topics provide their current state.
+Zeppelin's queries read a 15-minute **window** of append history: the range of recent events used by a query.
+Compacted topics provide their current state. Grafana and Jupyter read the cache instead, so their numbers
+differ: Grafana shows the time range you pick on the dashboard, and the notebook reads everything cached since
+the demo started.
 
 ## Privacy topics
 
@@ -94,15 +116,20 @@ docker compose up -d --build
 
 The rest of this page runs from `kafcacheql/demo`.
 
-Compose compiles the demo class in a Java 21 JDK container, starts the producer and Zeppelin, and installs
-the connection and notebook. No separate host compiler step is needed for the class.
+Compose compiles the demo class in a Java 21 JDK container, starts the producer, Zeppelin, the `sync`
+container, Grafana and Jupyter, and installs the connection, the Zeppelin note, the Grafana dashboard and the
+Jupyter notebook. No separate host compiler step is needed for the class.
 
 Open <http://localhost:8090> and select the **KafCacheQL web store** note. Run its seven paragraphs: three
 charts (orders per minute, revenue by product, late versus on-time deliveries), a three-topic join, and the
 current stock of a product, a masked customer join and transformed customer notes. Rerun a paragraph to see
 newer records.
 
-To check that all seven paragraphs run, without opening a browser:
+Grafana is at <http://localhost:3000>, with the **Web store** dashboard and no login, and Jupyter at
+<http://localhost:8888>, with the **web-store** notebook. See [Grafana and Jupyter](#grafana-and-jupyter).
+
+To check that all seven Zeppelin paragraphs, every Grafana panel and the notebook run, without opening a
+browser:
 
 ```sh
 docker compose run --rm check
@@ -184,6 +211,31 @@ kafcacheql --mode json "$URL" 'SELECT _key, _value FROM "shop-customer-profiles"
 
 Run `kafcacheql "$URL"` alone for an interactive session: type statements ending with `;`, such as the
 five-topic join above, and `quit` to leave.
+
+## Grafana and Jupyter
+
+Both read the cache file the driver writes, read-only, and never contact Kafka: **they show only what is
+already cached.** The `sync` container runs `SYNC shop-*` and then waits a minute, and Grafana refreshes every
+minute on its own schedule, so a new order usually shows up within one to two minutes; if a `SYNC` fails,
+until the next one succeeds. Zeppelin is different: it goes through the driver, so each of its queries fetches
+whatever it's missing.
+
+"Read-only" is a property of the connection: Grafana's data source and the notebook open the cache with
+`mode=ro`, so their queries can't change it. Grafana's anonymous viewers can't change the data source. In
+Jupyter, though, anyone who can run notebook code could open their own connection to the file, so treat
+notebook users as trusted with the cache, as you would anyone with access to the machine.
+
+- **Grafana** (<http://localhost:3000>): the **Web store** dashboard charts orders per minute, revenue and
+  deliveries from the cached topics through Grafana's SQLite data source. It refreshes on its own.
+- **Jupyter** (<http://localhost:8888>): the **web-store** notebook loads topics into pandas DataFrames and
+  charts them: orders per minute, revenue by product category, late versus on-time deliveries, and a join of
+  customer profiles on their masked email, which groups and joins without ever showing the real address.
+  Rerun its cells for newer data.
+
+Outside the demo, the same pattern needs only a cron job running `SYNC` and a program that opens the cache
+read-only. See [reading the cache from other
+programs](../docs/configuration.md#reading-the-cache-from-other-programs) and [keeping a cache
+warm](../docs/cli.md#keep-a-cache-warm).
 
 ## Producing faster
 

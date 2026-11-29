@@ -1,6 +1,7 @@
 """A completed web-store order per tick; business times compress its delivery lifecycle."""
 import json
 import os
+from pathlib import Path
 import signal
 import time
 import uuid
@@ -134,6 +135,12 @@ def main():
             if failures:
                 raise KafkaException(failures[0])
             sequence += 1
+            if sequence == 1:
+                # All twelve topics have a delivered example before the initial scheduled SYNC.
+                producer.flush()
+                if failures:
+                    raise KafkaException(failures[0])
+                Path("/tmp/ready").touch()
             if sequence % 20 == 0:
                 print(f"Completed {sequence} orders", flush=True)
             tick += 1 / rate

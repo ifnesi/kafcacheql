@@ -53,6 +53,7 @@ import org.apache.avro.Schema;
 import org.apache.avro.generic.GenericData;
 import org.apache.kafka.clients.admin.Admin;
 import org.apache.kafka.clients.admin.OffsetSpec;
+import org.apache.kafka.clients.producer.ProducerRecord;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -93,6 +94,255 @@ class JdbcIT {
         var result = new ArrayList<Integer>();
         while (rows.next()) result.add(rows.getInt(1));
         return result;
+    }
+
+    /** PLAN §10.1 Across processes: equal cache-shaping settings share the cache, differing ones are
+     * refused at once; a lone user may change settings; killed processes release their locks. The owner-only
+     * .users file holds per-setting digests, is never replaced, and simultaneous opens cannot bypass it.
+     */
+    @Test void separateProgramsHoldCompatibleCacheSettingsUntilTheirLastConnectionCloses() throws Exception {
+        String topic = topic("delete"); send(topic, 7, null);
+        var p = settings();
+        p.setProperty("cache.max.bytes", "100000003");
+        p.setProperty("mask.secret", "private-users-secret-34987");
+        p.setProperty("topic." + topic + ".mask", "_key");
+        Path users = Path.of(p.getProperty("cache.path") + ".users");
+        Object inode;
+        try (var first = cacheUser(p, topic)) {
+            first.open(); assertEquals("OPEN", first.line());
+            first.query();
+            var equal = (Properties) p.clone();
+            equal.setProperty("sync.fetch.parallelism", "1");
+            equal.setProperty("offline", "true");
+            equal.setProperty("append.default.window", "15m");
+            try (var second = cacheUser(equal, topic)) {
+                second.open(); assertEquals("OPEN", second.line()); second.query(); second.finish();
+            }
+            for (var change : List.of(Map.entry("cache.max.bytes", "100000019"),
+                    Map.entry("cache.retention.hours", "3"), Map.entry("topic." + topic + ".mode", "compacted"),
+                    Map.entry("topic." + topic + ".key.format", "string"),
+                    Map.entry("topic." + topic + ".value.format", "json"), Map.entry("mask.secret", "other-users-secret"))) {
+                var different = (Properties) p.clone(); different.setProperty(change.getKey(), change.getValue());
+                try (var second = cacheUser(different, topic)) {
+                    long start = System.nanoTime(); second.open(); String refusal = second.line();
+                    assertTrue(refusal.startsWith("REFUSED 08001 "), refusal);
+                    assertTrue(refusal.contains("another program has this cache open"), refusal);
+                    assertTrue(refusal.contains(change.getKey().equals("mask.secret") ? "topic." + topic + ".transform" : change.getKey()), refusal);
+                    String setting = change.getKey().equals("mask.secret") ? "topic." + topic + ".transform" : change.getKey();
+                    assertEquals("REFUSED 08001 Can't open cache " + p.getProperty("cache.path")
+                            + ": another program has this cache open with different settings: " + setting + ".", refusal);
+                    assertTrue(System.nanoTime() - start < TimeUnit.SECONDS.toNanos(5), "a mismatch doesn't wait for its holder");
+                    second.exited();
+                }
+                first.query(); // A refusal cannot release the first process's lease or disturb its rows.
+            }
+            assertEquals(java.nio.file.attribute.PosixFilePermissions.fromString("rw-------"), java.nio.file.Files.getPosixFilePermissions(users));
+            String stored = java.nio.file.Files.readString(users);
+            for (String value : List.of("100000003", "private-users-secret-34987", "_key", "append", "auto"))
+                assertFalse(stored.contains(value), "the users file must not contain setting values: " + value);
+            var properties = new Properties(); properties.load(new java.io.StringReader(stored));
+            String versionDigest = HexFormat.of().formatHex(java.security.MessageDigest.getInstance("SHA-256").digest(
+                    Integer.toString(io.github.ifnesi.kafcacheql.schema.AvroJsonConverter.VERSION).getBytes(java.nio.charset.StandardCharsets.UTF_8)));
+            assertEquals(versionDigest, properties.getProperty("decoder_version"));
+            inode = java.nio.file.Files.getAttribute(users, "unix:ino");
+            first.finish();
+        }
+        var changed = (Properties) p.clone(); changed.setProperty("cache.max.bytes", "100000019");
+        java.nio.file.Files.setPosixFilePermissions(users, java.nio.file.attribute.PosixFilePermissions.fromString("rw-r--r--"));
+        try (var lone = cacheUser(changed, topic)) {
+            lone.open(); assertEquals("OPEN", lone.line()); lone.query();
+            assertEquals(java.nio.file.attribute.PosixFilePermissions.fromString("rw-------"), java.nio.file.Files.getPosixFilePermissions(users));
+            assertEquals(inode, java.nio.file.Files.getAttribute(users, "unix:ino"));
+            // AutoCloseable kills the process: the next user must be able to change settings again.
+        }
+        try (var afterKill = cacheUser(p, topic)) {
+            afterKill.open(); assertEquals("OPEN", afterKill.line()); afterKill.query(); afterKill.finish();
+        }
+        try (var a = cacheUser(p, topic); var b = cacheUser(changed, topic)) {
+            a.open(); b.open();
+            String ar = a.line(), br = b.line();
+            assertEquals(1, List.of(ar, br).stream().filter("OPEN"::equals).count(), ar + " / " + br);
+            var winner = ar.equals("OPEN") ? a : b;
+            String refused = ar.equals("OPEN") ? br : ar;
+            assertTrue(refused.contains("another program has this cache open") && refused.contains("cache.max.bytes"), refused);
+            winner.query(); winner.finish();
+        }
+        assertEquals(inode, java.nio.file.Files.getAttribute(users, "unix:ino"));
+        // §10.1 / the maintainer's isolated-copy decision: refusing a second loader must not open
+        // another descriptor on .users, which would release the first loader's POSIX locks on close.
+        var urls = Arrays.stream(System.getProperty("java.class.path").split(java.io.File.pathSeparator))
+                .map(entry -> { try { return Path.of(entry).toUri().toURL(); }
+                    catch (java.net.MalformedURLException e) { throw new AssertionError(e); } }).toArray(java.net.URL[]::new);
+        try (var a = new java.net.URLClassLoader(urls, ClassLoader.getPlatformClassLoader());
+             var b = new java.net.URLClassLoader(urls, ClassLoader.getPlatformClassLoader())) {
+            Driver firstDriver = (Driver) a.loadClass(KafCacheQLDriver.class.getName()).getConstructor().newInstance();
+            Driver secondDriver = (Driver) b.loadClass(KafCacheQLDriver.class.getName()).getConstructor().newInstance();
+            try (var first = firstDriver.connect(URL, p)) {
+                try (var third = cacheUser(changed, topic)) {
+                    third.open(); assertTrue(third.line().contains("another program has this cache open")); third.exited();
+                }
+                // Collect both outcomes before asserting: on the old code the runtime error from the
+                // second loader is followed by the third process being admitted with different settings.
+                Exception refusal = assertJdbcThrows(Exception.class, () -> { try (var ignored = secondDriver.connect(URL, p)) {} });
+                try (var third = cacheUser(changed, topic)) {
+                    third.open(); String result = third.line();
+                    try (var statement = first.createStatement(); var rows = statement.executeQuery("SELECT n FROM " + StorageDdl.quote(topic))) {
+                        assertEquals(List.of(7), values(rows));
+                    }
+                    assertAll(
+                            () -> assertEquals("08001", assertInstanceOf(SQLException.class, refusal).getSQLState()),
+                            () -> assertEquals("Another copy of the KafCacheQL driver in this program already has "
+                                    + p.getProperty("cache.path") + " open; load the driver once, or use a different cache.path.", refusal.getMessage()),
+                            () -> assertTrue(result.contains("REFUSED 08001") && result.contains("another program has this cache open")
+                                    && result.contains("cache.max.bytes"), result));
+                    third.exited();
+                }
+                // Connections from the holder's own loader still share its context.
+                try (var same = firstDriver.connect(URL, p); var statement = same.createStatement();
+                     var rows = statement.executeQuery("SELECT n FROM " + StorageDdl.quote(topic))) { assertEquals(List.of(7), values(rows)); }
+            }
+            // Closing the holder releases the JVM marker, so the other copy can now use the cache.
+            // A failed opening after the locks were taken must release the marker too.
+            var wrong = (Properties) p.clone(); wrong.setProperty("offline", "true"); wrong.setProperty("mask.secret", "wrong-offline-secret");
+            assertTrue(assertJdbcThrows(SQLException.class, () -> secondDriver.connect(URL, wrong)).getMessage().contains("record transform settings"));
+            try (var next = secondDriver.connect(URL, changed); var statement = next.createStatement();
+                 var rows = statement.executeQuery("SELECT n FROM " + StorageDdl.quote(topic))) { assertEquals(List.of(7), values(rows)); }
+        }
+        // §10.1: a suspended opener cannot hold the gate indefinitely; waiting is cancellable.
+        try (var gate = cacheUser(p, topic, "gate")) {
+            gate.open(); assertEquals("GATE", gate.line());
+            var offline = (Properties) p.clone(); offline.setProperty("offline", "true");
+            long start = System.nanoTime();
+            var timeout = assertJdbcThrows(SQLException.class, () -> DriverManager.getConnection(URL, offline));
+            assertTrue(timeout.getMessage().contains("Timed out waiting to check the settings"), timeout.getMessage());
+            assertTrue(System.nanoTime() - start < TimeUnit.SECONDS.toNanos(8), "gate wait is bounded");
+            var interrupted = new CompletableFuture<SQLException>();
+            Thread opening = Thread.ofPlatform().start(() -> {
+                try (var ignored = DriverManager.getConnection(URL, offline)) { interrupted.completeExceptionally(new AssertionError("Opened through held gate")); }
+                catch (SQLException e) { interrupted.complete(e); }
+            });
+            try {
+                TestStack.await(() -> Arrays.stream(opening.getStackTrace()).anyMatch(frame -> frame.getClassName().endsWith("CacheUsers")
+                        && frame.getMethodName().equals("gate")), "opening waits for the held gate");
+                opening.interrupt();
+                var error = interrupted.get(2, TimeUnit.SECONDS);
+                assertEquals("57014", error.getSQLState());
+                io.github.ifnesi.kafcacheql.testkit.SqlErrors.assertReadable(error.getMessage());
+            } finally { opening.interrupt(); opening.join(2000); assertFalse(opening.isAlive()); }
+            gate.finish();
+        }
+    }
+
+    private CacheUser cacheUser(Properties properties, String topic) throws Exception { return cacheUser(properties, topic, "jdbc"); }
+    private CacheUser cacheUser(Properties properties, String topic, String mode) throws Exception {
+        Path file = java.nio.file.Files.createTempFile(dir, "user-", ".properties");
+        try (var output = java.nio.file.Files.newBufferedWriter(file)) { properties.store(output, null); }
+        var process = new ProcessBuilder(Path.of(System.getProperty("java.home"), "bin", "java").toString(),
+                "-Xmx1g", "-Djava.io.tmpdir=" + System.getProperty("java.io.tmpdir"), "-cp", System.getProperty("java.class.path"),
+                CacheUsersProcess.class.getName(), file.toString(), topic, mode).redirectError(ProcessBuilder.Redirect.INHERIT).start();
+        var user = new CacheUser(process);
+        assertEquals("READY", user.line());
+        return user;
+    }
+
+    private static final class CacheUser implements AutoCloseable {
+        final Process process;
+        final java.io.BufferedReader output;
+        CacheUser(Process process) { this.process = process; output = process.inputReader(); }
+        String line() throws Exception {
+            try (var reading = Executors.newVirtualThreadPerTaskExecutor()) {
+                var line = reading.submit(output::readLine);
+                try { return line.get(20, TimeUnit.SECONDS); }
+                catch (TimeoutException e) { process.destroyForcibly(); throw e; }
+            }
+        }
+        void command(String text) throws Exception { process.outputWriter().write(text + "\n"); process.outputWriter().flush(); }
+        void open() throws Exception { command("open"); }
+        void query() throws Exception { command("query"); assertEquals("ROW 7", line()); }
+        void exited() throws Exception { assertTrue(process.waitFor(10, TimeUnit.SECONDS)); assertEquals(0, process.exitValue()); }
+        void finish() throws Exception { command("close"); exited(); }
+        @Override public void close() throws java.io.IOException {
+            process.destroyForcibly();
+            try { assertTrue(process.waitFor(10, TimeUnit.SECONDS)); }
+            catch (InterruptedException e) { Thread.currentThread().interrupt(); throw new java.io.IOException(e); }
+            finally { output.close(); }
+        }
+    }
+
+    /** 0021b / PLAN §5.2: "isolation.level=read_committed"; §10: "The end of a range is
+     * consumer.position(), not last offset + 1." §16: "A transactional producer with aborted transactions."
+     * docs/sql.md, Transactions: "Records written without a transaction are read as usual";
+     * "Until it commits or aborts, nothing after its first record in that partition can be read,
+     * ordinary records included"; "Records from aborted transactions, and from transactions still open,
+     * are never read or cached." PLAN §18: an up-to-date query "fetches nothing".
+     */
+    @Test void appendTransactionsHoldBackOrdinaryRecordsAndCoverAbortedOnlyPartitions() throws Exception {
+        String topic = TestStack.uniqueTopic("jdbc-transactions"), table = StorageDdl.quote(topic);
+        TestStack.createTopic(topic, 2, Map.of("cleanup.policy", "delete"));
+        var p = settings();
+        p.setProperty("topic." + topic + ".key.format", "string");
+        p.setProperty("topic." + topic + ".value.format", "json");
+        TestStack.send(topic, 0, null, TestStack.utf8("key"), TestStack.utf8("{\"n\":0}"), null);
+        String sql = "SELECT n FROM " + table + " ORDER BY _partition, _offset";
+        try (var tx = TestStack.transactionalProducer(); var c = DriverManager.getConnection(URL, p);
+             var control = CacheContext.acquire(DriverConfig.load(URL, p)); var s = c.createStatement()) {
+            s.setQueryTimeout(10);
+            tx.beginTransaction();
+            tx.send(new ProducerRecord<>(topic, 0, TestStack.utf8("key"), TestStack.utf8("{\"n\":1}")))
+                    .get(10, TimeUnit.SECONDS);
+            TestStack.send(topic, 0, null, TestStack.utf8("key"), TestStack.utf8("{\"n\":2}"), null);
+            try (var rows = s.executeQuery(sql)) { assertEquals(List.of(0), values(rows)); }
+
+            tx.commitTransaction();
+            TestStack.awaitTransactionsSettled(topic);
+            try (var rows = s.executeQuery(sql)) { assertEquals(List.of(0, 1, 2), values(rows)); }
+
+            tx.beginTransaction();
+            tx.send(new ProducerRecord<>(topic, 0, TestStack.utf8("key"), TestStack.utf8("{\"n\":3}")))
+                    .get(10, TimeUnit.SECONDS);
+            TestStack.send(topic, 0, null, TestStack.utf8("key"), TestStack.utf8("{\"n\":4}"), null);
+            tx.send(new ProducerRecord<>(topic, 1, TestStack.utf8("key"), TestStack.utf8("{\"n\":99}")))
+                    .get(10, TimeUnit.SECONDS);
+            try (var rows = s.executeQuery(sql)) { assertEquals(List.of(0, 1, 2), values(rows)); }
+
+            tx.abortTransaction();
+            TestStack.awaitTransactionsSettled(topic);
+            try (var rows = s.executeQuery(sql)) { assertEquals(List.of(0, 1, 2, 4), values(rows)); }
+
+            var fetches = new AtomicInteger();
+            control.hooks(new SyncWorker.Hooks() {
+                @Override public void beforeFetch(io.github.ifnesi.kafcacheql.sync.SyncPlan plan) {
+                    fetches.incrementAndGet();
+                }
+            });
+            try (var rows = s.executeQuery(sql)) { assertEquals(List.of(0, 1, 2, 4), values(rows)); }
+            assertEquals(0, fetches.get(), "transaction markers and the aborted-only partition are covered too");
+        }
+    }
+
+    /** 0021b / PLAN §5.2: "isolation.level=read_committed"; §16: "A transactional producer with
+     * aborted transactions." docs/sql.md, Transactions: "An aborted update or tombstone never replaces
+     * or deletes a key."
+     */
+    @Test void compactedTransactionsKeepCommittedStateAfterAbortedUpdateAndTombstone() throws Exception {
+        String topic = topic("compact"), sql = "SELECT n FROM " + StorageDdl.quote(topic);
+        var p = settings();
+        p.setProperty("topic." + topic + ".key.format", "string");
+        p.setProperty("topic." + topic + ".value.format", "json");
+        TestStack.inTransaction(topic, true, tx -> tx.send(new ProducerRecord<>(
+                topic, TestStack.utf8("key"), TestStack.utf8("{\"n\":1}"))));
+        try (var c = DriverManager.getConnection(URL, p); var s = c.createStatement()) {
+            s.setQueryTimeout(10);
+            try (var rows = s.executeQuery(sql)) { assertEquals(List.of(1), values(rows)); }
+
+            TestStack.inTransaction(topic, false, tx -> tx.send(new ProducerRecord<>(
+                    topic, TestStack.utf8("key"), TestStack.utf8("{\"n\":2}"))));
+            try (var rows = s.executeQuery(sql)) { assertEquals(List.of(1), values(rows)); }
+
+            TestStack.inTransaction(topic, false, tx -> tx.send(new ProducerRecord<>(
+                    topic, TestStack.utf8("key"), null)));
+            try (var rows = s.executeQuery(sql)) { assertEquals(List.of(1), values(rows)); }
+        }
     }
 
     /** PLAN §8.7: SHOW uses getTables and dbstat; DESCRIBE uses getColumns, finding unknown online names

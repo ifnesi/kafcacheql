@@ -18,6 +18,14 @@ dependency-reduced-pom.xml
 # Plan and kanban stay local
 docs/execution/
 
+# Python: bytecode, virtual environments, notebook checkpoints
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.ipynb_checkpoints/
+.pytest_cache/
+
 # OS clutter and logs
 .DS_Store
 *.log

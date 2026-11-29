@@ -82,9 +82,11 @@ To check a draft against a real cluster, offer to run the command line with the 
 without a yes and never against a cluster the person didn't name. Build the command for their settings, from
 *cli.md* and *configuration.md › Authentication*: the URL's host list may be empty only when the file sets
 `bootstrap.servers`, and settings with a Java transform need the class-path launch in *cli.md*, not
-`java -jar`. `SHOW TABLES` only shows that the connection and topic listing work; a
-`SELECT * FROM "<topic>" LIMIT 1` on a schema-backed topic also exercises decoding and the Schema Registry
-credentials. Say which of these the check covered, and don't call the settings valid beyond that.
+`java -jar`. `SHOW TABLES` only shows that the connection and topic listing work. A `SELECT` on a
+schema-backed topic tests decoding and the Schema Registry credentials only for records not cached yet, and,
+without an `_offset` or `_timestamp` condition, can fetch the whole topic despite `LIMIT` (*sql.md › What a
+query reads*): add such a condition, or use a tail query. Say which of these the check covered, and don't call
+the settings valid beyond that.
 
 ## Shape of an answer
 

@@ -57,9 +57,9 @@ These are measurements of an opt-in window; the [default is `all`](configuration
 
 ## Parallel fetch
 
-A first full query of a six-partition append topic of 3,000,000 records, with `sync.fetch.parallelism` 1 and 4
-(the default). Each fetching thread also decodes its own records; Schema Registry is still asked once per
-schema ID. SQLite has one writer, so writing stays sequential:
+A first full query of a six-partition append topic of 3,000,000 records on the local broker, with
+`sync.fetch.parallelism` 1 and 4. Each fetching thread also decodes its own records; Schema Registry is still
+asked once per schema ID. SQLite has one writer, so writing stays sequential:
 
 | Consumers | First full query | Fetching and decoding | SQLite writing |
 |---|---:|---:|---:|
@@ -69,12 +69,30 @@ schema ID. SQLite has one writer, so writing stays sequential:
 Four consumers were 1.5 times faster here. SQLite writing accounted for most of the remaining time. Results on
 other machines or remote clusters will differ.
 
+### Remote cluster
+
+The same machine against a Confluent Cloud cluster in AWS `eu-central-1`, over a home internet connection: a
+first full `SYNC` of a 16-partition topic of 1,600,000 records of 100 bytes, each run into a new cache.
+Measured 2026-11-29:
+
+| `sync.fetch.parallelism` | First full `SYNC` |
+|---:|---:|
+| 1 | 124.7 s |
+| 4 | 38.8 s |
+| 8 (the default) | 26.1 s |
+| 16 | 22.7 s |
+
+Over a network, consumers spend most of their time waiting for Kafka's replies, so more of them help much more
+than on a local broker. Beyond 8, SQLite's single writer limits the gain again. Try `16` for large topics on
+a remote cluster.
+
 ## Running the measurement
 
 To repeat these scenarios on your machine, run the two measurements below. The first compares full topics and
 query windows; the second compares one and four consumers.
 
-With the [quick start](../README.md#quick-start)'s stack running, from the repository's top folder, `kafcacheql`:
+With the [quick start](../README.md#quick-start)'s stack running, from the repository's top folder,
+`kafcacheql`:
 
 ```sh
 mvn test-compile failsafe:integration-test failsafe:verify \

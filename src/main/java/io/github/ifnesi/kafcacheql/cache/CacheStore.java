@@ -418,6 +418,12 @@ public final class CacheStore implements AutoCloseable {
         }
     }
 
+    /** Create an owner-only coordination file, or tighten an existing one without replacing it. */
+    public static void ownerOnlyFile(Path file) throws SQLException {
+        createIfMissing(file, true);
+        restrictPermissions(file);
+    }
+
     /** The cache and its WAL, shared-memory and journal files: owner-only, whoever created them. */
     private static void restrictPermissions(Path file) throws SQLException {
         if (!posix()) {

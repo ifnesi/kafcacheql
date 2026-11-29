@@ -15,7 +15,6 @@ import io.github.ifnesi.kafcacheql.cache.TopicRegistry;
 import io.github.ifnesi.kafcacheql.config.ConfigErrors;
 import io.github.ifnesi.kafcacheql.config.DriverConfig;
 import io.github.ifnesi.kafcacheql.config.DriverLoader;
-import io.github.ifnesi.kafcacheql.config.Format;
 import io.github.ifnesi.kafcacheql.config.Mode;
 import io.github.ifnesi.kafcacheql.kafka.ClientSettings;
 import io.github.ifnesi.kafcacheql.kafka.EndOffsets;
@@ -32,7 +31,6 @@ import java.sql.Statement;
 import java.time.Instant;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
-import java.util.HashSet;
 import java.util.Map;
 import java.util.Optional;
 import java.util.OptionalLong;
@@ -50,6 +48,7 @@ public final class CacheContext {
     private final DriverConfig config;
     private final ClientSettings settings;
     private final SyncWorker worker;
+    private final CacheUsers users;
     private final RecordTransforms transforms;
     private volatile CacheStore cache;
     private final CompletableFuture<Void> closed = new CompletableFuture<>();
@@ -66,7 +65,12 @@ public final class CacheContext {
         this.config = config;
         this.settings = settings;
         transforms = new RecordTransforms(config);
-        worker = new SyncWorker(path, cluster, config, settings, transforms);
+        users = CacheUsers.acquire(path, CacheSettings.digests(config, transforms));
+        try { worker = new SyncWorker(path, cluster, config, settings, transforms); }
+        catch (RuntimeException | Error e) {
+            try { users.close(); } catch (SQLException close) { e.addSuppressed(close); }
+            throw e;
+        }
 
     }
 
@@ -452,26 +456,16 @@ public final class CacheContext {
     }
 
     private void compatible(DriverConfig other, ClientSettings clients) throws SQLException {
-        if (!config.cacheMaxBytes().equals(other.cacheMaxBytes())) different("cache.max.bytes");
-        if (!config.cacheRetentionHours().equals(other.cacheRetentionHours())) different("cache.retention.hours");
+        var differences = CacheSettings.differences(CacheSettings.values(config), CacheSettings.values(other));
+        if (!differences.isEmpty()) {
+            String setting = differences.getFirst();
+            if (setting.endsWith(".transform")) setting = "record transform (" + setting + ")";
+            throw ConfigErrors.problem("The open cache " + path + " has a different " + setting + " setting");
+        }
         if (!config.clientId().equals(other.clientId()) || !settings.consumer().equals(clients.consumer())
                 || !settings.admin().equals(clients.admin()) || !settings.schemaRegistry().equals(clients.schemaRegistry())) {
             throw ConfigErrors.problem("The open cache " + path + " has different client settings");
         }
-        Set<String> topics = new HashSet<>(config.topics().keySet());
-        topics.addAll(other.topics().keySet());
-        for (String topic : topics) {
-            var a = config.topic(topic); var b = other.topic(topic);
-            if (!a.transforms().equals(b.transforms()) || (a.transforms().enabled() && !config.maskSecret().equals(other.maskSecret())))
-                different("record transform for " + topic);
-            if (!a.mode().equals(b.mode())) different("topic." + topic + ".mode");
-            if (a.keyFormat().orElse(Format.AUTO) != b.keyFormat().orElse(Format.AUTO)) different("topic." + topic + ".key.format");
-            if (a.valueFormat().orElse(Format.AUTO) != b.valueFormat().orElse(Format.AUTO)) different("topic." + topic + ".value.format");
-        }
-    }
-
-    private void different(String setting) throws SQLException {
-        throw ConfigErrors.problem("The open cache " + path + " has a different " + setting + " setting");
     }
 
     private <T> T read(SqlWork<T> work) throws SQLException {
@@ -571,7 +565,11 @@ public final class CacheContext {
         }
         try { worker.close(); }
         catch (SQLException e) { if (failure == null) failure = e; else failure.addSuppressed(e); }
-        finally { OPEN.remove(path, this); closed.complete(null); }
+        finally {
+            try { users.close(); }
+            catch (SQLException e) { if (failure == null) failure = e; else failure.addSuppressed(e); }
+            finally { OPEN.remove(path, this); closed.complete(null); }
+        }
         if (failure != null) throw failure;
     }
 }

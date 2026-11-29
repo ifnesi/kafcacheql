@@ -58,8 +58,8 @@ Every statement the driver accepts works here, including the [cache statements](
 | `help`, `quit`, `exit` in the session | Nothing; they need no `;` |
 
 As in any SQL, a table name that contains `-` or `.` needs double quotes: `DESCRIBE "shop-orders"`, not
-`DESCRIBE shop-orders`, which fails with a syntax error that says so. `SYNC` is the exception: it takes topic
-names and patterns with or without quotes.
+`DESCRIBE shop-orders`, which fails with a syntax error that says so. `SYNC` and `SHOW TABLES` are the
+exceptions: they take topic names and patterns with or without quotes.
 
 To run a script, pass it on standard input. A statement ends with a `;` at the end of a line, so a `;` inside
 a line, such as in a quoted value, doesn't end it:
@@ -125,8 +125,8 @@ Docs: https://github.com/ifnesi/kafcacheql/blob/main/docs/cli.md
 - History is kept in memory only, never written to a file, since queries can contain customer data.
 - `mode` shows how results print, and `mode line` (or `table`, `json`) changes it for the rest of the
   session. The session starts in the mode given with `--mode`.
-- `help`, `mode`, `quit` and `exit` are session commands, not SQL: a script or argument sends them to the driver,
-  which refuses them.
+- `help`, `mode`, `quit` and `exit` are session commands, not SQL: a script or argument sends them to the
+  driver, which refuses them.
 
 ## Output
 
@@ -214,17 +214,18 @@ In a pattern, `*` matches any run of characters and `?` exactly one, anywhere in
 | `?rders` | `orders`, `Orders` |
 
 Matching is case-sensitive, as Kafka topic names are: `orders` doesn't match `Orders`. Patterns only match
-topics the navigator lists, so a topic hidden by `topics.include` or `topics.exclude` is never synced. Topic names need no
-quotes here, even with `-` or `.`. A pattern that matches no topic fails the statement before anything is
-fetched, so a typo in a scheduled job shows up as an error.
+topics the navigator lists, so a topic hidden by `topics.include` or `topics.exclude` is never synced. Topic
+names need no quotes here, even with `-` or `.`. A pattern that matches no topic fails the statement before
+anything is fetched, so a typo in a scheduled job shows up as an error.
 
 The same patterns filter `SHOW TABLES`, for example `SHOW TABLES shop-order*;`. There, a pattern that
 matches nothing just returns no rows.
 
 A systemd timer works the same way.
 
-- **Use the same settings file as your SQL editor.** Different cache or transform settings would rebuild each
-  other's topics.
+- **Use the same settings file as your SQL editor.** While your editor has the cache open, a run whose
+  settings shape the cache differently is refused; see [cache
+  sharing](configuration.md#cache-lifecycle-and-sharing).
 - **Runs never overlap.** If the previous run is still syncing, the next fails at once instead of fetching the
   same records again; it exits with 1 and the next scheduled run carries on.
 - **Queries on cached records don't wait** for a running `SYNC`. A query that must fetch waits its turn, as

@@ -1,0 +1,160 @@
+{
+  "uid": "web-store",
+  "title": "Web store",
+  "schemaVersion": 41,
+  "version": 1,
+  "editable": false,
+  "tags": [
+    "Kafka",
+    "KafCacheQL"
+  ],
+  "timezone": "browser",
+  "time": {
+    "from": "now-15m",
+    "to": "now"
+  },
+  "refresh": "1m",
+  "annotations": {
+    "list": []
+  },
+  "panels": [
+    {
+      "id": 1,
+      "title": "Orders per minute",
+      "type": "timeseries",
+      "datasource": {
+        "type": "frser-sqlite-datasource",
+        "uid": "store-cache"
+      },
+      "gridPos": {
+        "h": 9,
+        "w": 24,
+        "x": 0,
+        "y": 0
+      },
+      "description": "Reads cached topic views only. SYNC refreshes the cache every minute; Kafka timestamps are milliseconds. The SQLite plugin takes seconds, so the minute buckets divide _timestamp by 1000.",
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "frser-sqlite-datasource",
+            "uid": "store-cache"
+          },
+          "rawQueryText": "SELECT (o._timestamp / 60000) * 60 AS time, count(*) AS orders\nFROM \"shop-orders\" o\nWHERE o._timestamp >= $__from AND o._timestamp <= $__to\nGROUP BY time ORDER BY time",
+          "queryText": "SELECT (o._timestamp / 60000) * 60 AS time, count(*) AS orders\nFROM \"shop-orders\" o\nWHERE o._timestamp >= $__from AND o._timestamp <= $__to\nGROUP BY time ORDER BY time",
+          "timeColumns": [
+            "time"
+          ],
+          "queryType": "time series"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        }
+      }
+    },
+    {
+      "id": 2,
+      "title": "Revenue by product",
+      "type": "barchart",
+      "datasource": {
+        "type": "frser-sqlite-datasource",
+        "uid": "store-cache"
+      },
+      "gridPos": {
+        "h": 9,
+        "w": 12,
+        "x": 0,
+        "y": 9
+      },
+      "description": "Reads cached topic views only. SYNC refreshes the cache every minute; Kafka timestamps are milliseconds.",
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "frser-sqlite-datasource",
+            "uid": "store-cache"
+          },
+          "rawQueryText": "SELECT p.name AS product, round(sum(i.quantity * i.unit_price_cents) / 100.0, 2) AS revenue\nFROM \"shop-order-items\" i JOIN \"shop-products\" p ON i.product_id = p.product_id\nWHERE i._timestamp >= $__from AND i._timestamp <= $__to\nGROUP BY p.name ORDER BY revenue DESC",
+          "queryText": "SELECT p.name AS product, round(sum(i.quantity * i.unit_price_cents) / 100.0, 2) AS revenue\nFROM \"shop-order-items\" i JOIN \"shop-products\" p ON i.product_id = p.product_id\nWHERE i._timestamp >= $__from AND i._timestamp <= $__to\nGROUP BY p.name ORDER BY revenue DESC",
+          "timeColumns": [],
+          "queryType": "table"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "currencyUSD"
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "xField": "product",
+        "orientation": "vertical"
+      }
+    },
+    {
+      "id": 3,
+      "title": "Deliveries: late versus on time",
+      "type": "piechart",
+      "datasource": {
+        "type": "frser-sqlite-datasource",
+        "uid": "store-cache"
+      },
+      "gridPos": {
+        "h": 9,
+        "w": 12,
+        "x": 12,
+        "y": 9
+      },
+      "description": "Reads cached topic views only. SYNC refreshes the cache every minute; Kafka timestamps are milliseconds.",
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "frser-sqlite-datasource",
+            "uid": "store-cache"
+          },
+          "rawQueryText": "SELECT CASE WHEN s.delivered_at > s.promised_at THEN 'Late' ELSE 'On time' END AS delivery,\ncount(*) AS shipments FROM \"shop-shipments\" s\nWHERE s._timestamp >= $__from AND s._timestamp <= $__to\nGROUP BY delivery ORDER BY delivery",
+          "queryText": "SELECT CASE WHEN s.delivered_at > s.promised_at THEN 'Late' ELSE 'On time' END AS delivery,\ncount(*) AS shipments FROM \"shop-shipments\" s\nWHERE s._timestamp >= $__from AND s._timestamp <= $__to\nGROUP BY delivery ORDER BY delivery",
+          "timeColumns": [],
+          "queryType": "table"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "pieType": "pie",
+        "reduceOptions": {
+          "values": true,
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": ""
+        }
+      }
+    }
+  ]
+}
