@@ -74,6 +74,8 @@ KafCacheQL needs none of that:
 - **A local cache:** a rerun fetches only new records, and cached topics stay queryable offline.
 - **Made for debugging:** a record that fails to decode stays a row, with its error, partition and offset.
   On topics without [transforms](docs/transforms.md), its raw bytes and headers stay too.
+- **Your own commands:** save the queries you run every day as [user commands](docs/commands.md), SQL files
+  with typed arguments, and run them by name from the command line: `/tail shop-orders 5`.
 
 How much the cache saves, for a 3-million-record topic on one machine with a local broker (single runs, not a
 benchmark; see the [measurements](docs/performance.md)):
@@ -88,7 +90,23 @@ benchmark; see the [measurements](docs/performance.md)):
 From a terminal: build the driver, start the [web-store demo](demo/README.md), then query its topics with the
 [command line](docs/cli.md):
 
-![Building the driver, starting the demo, its topics in Control Center, then kafcacheql running help, SHOW TABLES, DESCRIBE, SHOW LAG, SYNC, mode line and SELECT](docs/imgs/kafcacheql-cli-demo.gif)
+![Building the driver, starting the demo, its topics in Control Center, then kafcacheql 0.5.0 running help with the user commands, SHOW TABLES, DESCRIBE, SHOW LAG, help stats and /stats, mode line, help tail and /tail](docs/imgs/kafcacheql-cli-demo.gif)
+
+Queries you run often become [user commands](docs/commands.md): a SQL file in `~/.kafcacheql/commands/` with
+typed placeholders, run by name with arguments, listed by `help` and completed by TAB. Five
+[examples](examples/commands/) come with the repository:
+
+```text
+kafcacheql> help tail
+/tail <table> [<int>=20]
+
+-- Last records by partition offset
+SELECT * FROM ${1:table} ORDER BY _offset DESC LIMIT ${2:int=20};
+
+kafcacheql> /tail shop-orders 5
+```
+
+They work from scripts too: `kafcacheql "$URL" '/stats shop-orders'`.
 
 The same `shop-customers` topic in three tools. In Confluent Control Center:
 
@@ -187,6 +205,7 @@ topics are always read to their full current state. See [what a query reads](doc
 
 - [SQL reference and examples](docs/sql.md): joins, JSON, offset ranges and tail queries.
 - [Command line](docs/cli.md): run SQL from a terminal or a script, and keep a cache warm with `SYNC`.
+- [User commands](docs/commands.md): your own `/name` SQL shortcuts, with typed and optional arguments.
 - [Configuration](docs/configuration.md): authentication, windows, parallel fetching, cache limits and offline
   use.
 - [DBeaver and DataGrip](docs/tools.md): driver setup and replacing the JAR safely.

@@ -56,7 +56,11 @@ class CliIT {
         String messages() { return UNSAFE_WARNING.matcher(err).replaceAll(""); }
     }
     private Output run(String input, String... args) throws Exception {
+        return runAtHome(dir, input, args);
+    }
+    private Output runAtHome(Path home, String input, String... args) throws Exception {
         List<String> command = new ArrayList<>(List.of(java(), "-Xmx1g", "-Djava.io.tmpdir=" + System.getProperty("java.io.tmpdir"), "-jar", jar()));
+        if (home != null) command.add(1, "-Duser.home=" + home);
         command.addAll(List.of(args));
         Path out = Files.createTempFile(dir, "stdout", ".txt"), err = Files.createTempFile(dir, "stderr", ".txt");
         Process process = new ProcessBuilder(command).redirectOutput(out.toFile()).redirectError(err.toFile()).start();
@@ -385,6 +389,403 @@ class CliIT {
         assertEquals("[]", lag.out().lines().toList().get(1));
         var offline = run("", url + "&offline=true", "SHOW LAG");
         assertEquals(1, offline.status()); assertEquals("ERROR: SHOW LAG needs Kafka and cannot run offline.\n", offline.messages());
+    }
+
+    private Path command(String name, String body) throws Exception {
+        Path folder = Files.createDirectories(dir.resolve(".kafcacheql/commands"));
+        return Files.writeString(folder.resolve(name + ".sql"), body);
+    }
+    private Output userRun(String input, String... args) throws Exception { return runAtHome(dir, input, args); }
+
+    /** PLAN §14.1: arguments are split "the same way when running and when completing with TAB";
+     * a quote opens an argument only when wrapped, and an unclosed quote keeps the cursor in that argument. */
+    @Test void userCommandCompletionUsesTheExecutionSplitter() throws Exception {
+        String topic = topic(), url = url(topic);
+        command("two", "SELECT ${1:string} AS text, n FROM ${2:table};\n");
+        pty(topic, url, "commands-shared-split");
+    }
+
+    /** PLAN §14.1: "Arguments, and the command name before them, are split on whitespace
+     * (Character.isWhitespace), the same way when running and when completing with TAB." */
+    @Test void userCommandWhitespaceUsesOneRule() throws Exception {
+        String topic = topic(), url = url(topic);
+        command("two", "SELECT ${1:string} AS text, n FROM ${2:table};\n");
+        for (String space : List.of(" ", "\t", "\u2003", "\u2009", "\u001c")) {
+            var output = userRun("", "--mode", "json", url, "/two" + space + "'a" + space + "b'" + space + topic);
+            assertEquals(0, output.status(), output.messages()); assertEquals("", output.messages());
+            var rows = JSON.readTree(output.out()); assertEquals(1, rows.size());
+            assertEquals("a" + space + "b", rows.get(0).get("text").textValue()); assertEquals(7, rows.get(0).get("n").intValue());
+        }
+        var script = userRun("/two\u2003O\u2003" + topic + "\n", "--mode", "json", url);
+        assertEquals(0, script.status(), script.messages()); assertEquals("", script.messages());
+        assertEquals("[{\"text\":\"O\",\"n\":7}]\n", script.out());
+        pty(topic, url, "commands-unicode-space");
+    }
+
+    /** PLAN §14.1: "Any other ${ in the file (unfinished, nested, or a default holding { or })
+     * is a file error naming it, never left as text." */
+    @Test void strayUserCommandPlaceholdersAreFileErrors() throws Exception {
+        String topic = topic(), url = url(topic);
+        for (String placeholder : List.of("${1:int", "${bad${1:int=2}}", "${1:string=a{b}",
+                "${bad}", "${1:int=2} ${")) {
+            Path file = command("broken", "-- " + placeholder + "\nSELECT 1 AS never;\n");
+            var output = userRun("", url, "/broken");
+            assertEquals(1, output.status(), placeholder); assertEquals("", output.out());
+            assertTrue(output.messages().contains(file.toString()), output.messages());
+        }
+        // The first closing brace ends the placeholder; later text is outside its default.
+        command("literal", "-- ${1:string=a}b}\nSELECT ${1:string} AS value;\n");
+        var literal = userRun("", "--mode", "json", url, "/literal");
+        assertEquals(0, literal.status(), literal.messages()); assertEquals("", literal.messages());
+        assertEquals("[{\"value\":\"a\"}]\n", literal.out());
+        pty(topic, url, "commands-malformed-placeholder");
+    }
+
+    /** PLAN §14.1: "table (written as a quoted identifier, quoted as TAB completion quotes topic names)";
+     * JDBC's quote character is doubled so the whole argument remains one identifier. */
+    @Test void userCommandTableArgumentsDoubleIdentifierQuotes() throws Exception {
+        String url = url(topic());
+        command("quotecheck", "SELECT 1 AS ${1:table};\n");
+        var output = userRun("", "--mode", "json", url, "/quotecheck a\"b");
+        assertEquals(0, output.status(), output.messages()); assertEquals("", output.messages());
+        var rows = JSON.readTree(output.out()); assertEquals(1, rows.size()); assertEquals(1, rows.get(0).size());
+        assertEquals(1, rows.get(0).get("a\"b").intValue());
+    }
+
+    /** PLAN §14.1: "a file with an error is listed with its error in place of a description,
+     * and the others still show"; TAB leaves a file with an error out. */
+    @Test void brokenUserCommandsStayInHelpButNotCompletion() throws Exception {
+        String topic = topic(), url = url(topic);
+        command("a", "-- One\nSELECT 1;\n");
+        command("broken", "SELECT ${2:int};\n");
+        command("read", "-- Read records\nSELECT n FROM ${1:table};\n");
+        pty(topic, url, "commands-broken-list");
+    }
+
+    /** PLAN §14.1: "int (a whole number, checked)" and defaults are checked when the file is read.
+     * The manager's clarification requires Long.parseLong and writing the parsed value. */
+    @Test void userCommandIntegersUseTheLongRange() throws Exception {
+        String url = url(topic());
+        command("integer", "SELECT '${1:int}' AS value;\n");
+        for (String value : List.of("9223372036854775808", "-9223372036854775809")) {
+            var output = userRun("", url, "/integer " + value, "SELECT 999 AS never");
+            assertEquals(1, output.status()); assertEquals("", output.out());
+            assertTrue(output.messages().contains("Usage: /integer <int>"), output.messages());
+        }
+        for (var value : List.of(Map.entry("+0009", "9"),
+                Map.entry("-9223372036854775808", "-9223372036854775808"),
+                Map.entry("9223372036854775807", "9223372036854775807"))) {
+            var output = userRun("", "--mode", "json", url, "/integer " + value.getKey());
+            assertEquals(0, output.status(), output.messages()); assertEquals("", output.messages());
+            assertEquals(value.getValue(), JSON.readTree(output.out()).get(0).get("value").textValue());
+        }
+        Path file = command("integer", "SELECT ${1:int=9223372036854775808};\n");
+        var invalidDefault = userRun("", url, "/integer 1");
+        assertEquals(1, invalidDefault.status()); assertEquals("", invalidDefault.out());
+        assertTrue(invalidDefault.messages().contains(file.toString()), invalidDefault.messages());
+    }
+
+    /** PLAN §14.1: "Example commands are in the repository under examples/commands";
+     * topic first, optional row limits, latest first; §8.4 distinguishes offset tail from timestamp ordering. */
+    @Test void allUserCommandExamplesQueryRealRecords() throws Exception {
+        String topic = TestStack.uniqueTopic("cli-examples");
+        TestStack.createTopic(topic, 1, Map.of("cleanup.policy", "delete"));
+        String key = "O'Brien space";
+        long first = TestStack.recent(0), latest = TestStack.recent(20), damaged = TestStack.recent(10);
+        TestStack.sendString(topic, key, "{\"n\":1}", first);
+        TestStack.sendString(topic, "other", "{\"n\":2}", latest);
+        TestStack.sendString(topic, key, "not json", damaged);
+        String url = url(topic) + "&topic." + topic + ".key.format=string";
+        for (String name : List.of("tail", "last", "findkey", "errors", "stats")) {
+            command(name, Files.readString(Path.of("examples/commands/" + name + ".sql")));
+        }
+        var output = userRun("", "--mode", "json", url, "/tail " + topic + " 2", "/last " + topic + " 2",
+                "/findkey " + topic + " '" + key.replace("'", "''") + "'", "/errors " + topic, "/stats " + topic);
+        assertEquals(0, output.status(), output.messages());
+        var results = output.out().lines().map(line -> {
+            try { return JSON.readTree(line); }
+            catch (java.io.IOException invalid) { throw new java.io.UncheckedIOException(invalid); }
+        }).toList();
+        assertEquals(5, results.size(), output.out());
+        var tail = results.get(0); assertEquals(2, tail.size());
+        assertEquals(2, tail.get(0).get("_offset").longValue()); assertEquals(1, tail.get(1).get("_offset").longValue());
+        var last = results.get(1); assertEquals(2, last.size());
+        assertEquals(1, last.get(0).get("_offset").longValue()); assertEquals(2, last.get(1).get("_offset").longValue());
+        var found = results.get(2); assertEquals(2, found.size());
+        assertEquals(2, found.get(0).get("_offset").longValue()); assertEquals(0, found.get(1).get("_offset").longValue());
+        for (var row : found) assertEquals(key, row.get("_key").textValue());
+        var errors = results.get(3); assertEquals(1, errors.size());
+        var error = errors.get(0);
+        assertEquals(0, error.get("_partition").intValue()); assertEquals(2, error.get("_offset").longValue());
+        assertEquals(damaged, error.get("_timestamp").longValue());
+        assertTrue(error.get("_decode_error").isTextual()); assertFalse(error.get("_decode_error").textValue().isBlank());
+        var stats = results.get(4); assertEquals(1, stats.size());
+        assertEquals(0, stats.get(0).get("_partition").intValue()); assertEquals(3, stats.get(0).get("records").longValue());
+        assertEquals(0, stats.get(0).get("first_offset").longValue()); assertEquals(2, stats.get(0).get("last_offset").longValue());
+    }
+
+    /** §14.1: "All placeholders are filled in one pass over the text, inside string literals and comments too."
+     * Typed table/string substitution quotes identifiers and doubles literal quotes; int is checked as a whole number.
+     * "One wrapped in single or double quotes may hold spaces, with that quote doubled inside." */
+    @Test void userCommandSubstitutesTypedArgumentsOnce() throws Exception {
+        String topic = topic(), url = url(topic);
+        String text = "O'Brien ${1:int} costs $5 \\ today for a \"big customer\"";
+        TestStack.send(topic, 0, null, null, JSON.writeValueAsBytes(Map.of("n", 12, "text", text)), null);
+        command("find", "-- Find ${1:int} in ${2:table}\n"
+                + "SELECT n, ${1:int} AS supplied, '${1:int}' AS inside FROM ${2:table} "
+                + "WHERE _value ->> '$.text' = ${3:string} AND n = ${1:int};\n");
+        for (String argument : List.of("'" + text.replace("'", "''") + "'", "\"" + text.replace("\"", "\"\"") + "\"")) {
+            var output = userRun("", "--mode", "json", url, "/find 12 " + topic + " " + argument);
+            assertEquals(0, output.status(), output.messages()); assertEquals("", output.messages());
+            var rows = JSON.readTree(output.out()); assertEquals(1, rows.size());
+            var row = rows.get(0);
+            assertEquals(12, row.get("n").intValue()); assertEquals(12, row.get("supplied").intValue());
+            assertEquals("12", row.get("inside").textValue());
+        }
+    }
+
+    /** §14.1: "/tail ... stays a tail query ... one ordered by _timestamp gets no tail fetch." */
+    @Test void userTailFetchesOnlyTheTail() throws Exception {
+        String topic = topic(), url = url(topic);
+        for (int i = 1; i < 10; i++) TestStack.send(topic, 0, null, null, JSON.writeValueAsBytes(Map.of("n", i)), null);
+        for (String name : List.of("tail", "last")) command(name, Files.readString(Path.of("examples/commands/" + name + ".sql")));
+        var tail = userRun("", "--mode", "json", url, "/tail " + topic + " 2", "SHOW TABLES");
+        assertEquals(0, tail.status(), tail.messages()); assertEquals("", tail.messages());
+        var lines = tail.out().lines().toList();
+        var rows = JSON.readTree(lines.get(0)); assertEquals(2, rows.size());
+        assertEquals(9, rows.get(0).get("_offset").longValue()); assertEquals(8, rows.get(1).get("_offset").longValue());
+        assertEquals(2, JSON.readTree(lines.get(1)).get(0).get("cached_rows").longValue());
+        var last = userRun("", "--mode", "json", url, "/last " + topic + " 2", "SHOW TABLES");
+        assertEquals(0, last.status(), last.messages()); assertEquals("", last.messages());
+        assertEquals(10, JSON.readTree(last.out().lines().toList().get(1)).get(0).get("cached_rows").longValue());
+    }
+
+    /** §14.1: "Too few or too many arguments (Expected 1 argument., Expected 1 to 3 arguments.),
+     * or one that doesn't fit its type, is an error showing the usage, and nothing runs";
+     * a table argument "already quoted ... is taken as the name inside". */
+    @Test void userCommandArgumentErrorsRunNothing() throws Exception {
+        String topic = topic(), url = url(topic);
+        command("read", "-- Read a topic\nSELECT * FROM ${2:table} LIMIT ${1:int};\n");
+        for (String args : List.of("", "2", "2 " + topic + " extra", "bad " + topic, "1.5 " + topic, "1; " + topic, "2 'unclosed")) {
+            var output = userRun("", url, "/read " + args, "SELECT 999 AS never");
+            assertEquals(1, output.status(), output.messages()); assertEquals("", output.out());
+            assertTrue(output.messages().contains("/read <int> <table>"), output.messages());
+        }
+        command("one", "SELECT n FROM ${1:table};\n");
+        command("optional", "SELECT n, ${2:string=text} AS text FROM ${1:table} LIMIT ${3:int=20};\n");
+        for (var shape : List.of(
+                List.of("one", "Expected 1 argument.", "/one <table>"),
+                List.of("read", "Expected 2 arguments.", "/read <int> <table>"),
+                List.of("optional", "Expected 1 to 3 arguments.", "/optional <table> [<string>=text] [<int>=20]"))) {
+            for (String args : List.of("", " a b c d")) {
+                var output = userRun("", url, "/" + shape.get(0) + args, "SELECT 999 AS never");
+                assertEquals(1, output.status()); assertEquals("", output.out());
+                assertEquals("ERROR: " + shape.get(1) + "\nUsage: " + shape.get(2) + "\n", output.messages());
+            }
+        }
+        for (String table : List.of("\"" + topic, "\"" + topic + "\"suffix", "\"" + topic + "\"\"")) {
+            var output = userRun("", url, "/read 2 " + table, "SELECT 999 AS never");
+            assertEquals(1, output.status()); assertEquals("", output.out());
+            assertTrue(output.messages().contains("Invalid quoted argument"), output.messages());
+            assertTrue(output.messages().contains("Usage: /read <int> <table>"), output.messages());
+        }
+        var cache = userRun("", "--mode", "json", url, "SHOW TABLES");
+        assertEquals(0, cache.status(), cache.messages());
+        assertTrue(JSON.readTree(cache.out()).get(0).get("cached_rows").isNull(), cache.out());
+    }
+
+    /** PLAN §14.1: "a ; ending the command (spaces around it allowed) is dropped";
+     * "an argument that itself ends in ; is single-quoted"; commands work in sessions, stdin and arguments. */
+    @Test void userCommandsAllowTrailingSemicolons() throws Exception {
+        String topic = topic(), url = url(topic);
+        for (int i = 1; i <= 20; i++) TestStack.send(topic, 0, null, null, JSON.writeValueAsBytes(Map.of("n", i)), null);
+        for (String name : List.of("stats", "tail")) {
+            command(name, Files.readString(Path.of("examples/commands/" + name + ".sql")));
+        }
+        command("literal", "SELECT ${1:string} AS text;\n");
+        var invocations = List.of("/stats \"" + topic + "\" ;", "/stats \"" + topic + "\";", "/stats " + topic + ";",
+                "/tail \"" + topic + "\" ;", "/tail \"" + topic + "\" 10; \u2003",
+                "/literal 'abc;'", "/literal 'abc;';", "/literal \"abc;\"", "/literal \"abc;\";");
+        for (boolean stdin : List.of(false, true)) {
+            var output = stdin ? userRun(String.join("\n", invocations) + "\n", "--mode", "json", url)
+                    : userRun("", java.util.stream.Stream.concat(java.util.stream.Stream.of("--mode", "json", url),
+                            invocations.stream()).toArray(String[]::new));
+            assertEquals(0, output.status(), output.messages()); assertEquals("", output.messages());
+            var lines = output.out().lines().toList(); assertEquals(invocations.size(), lines.size(), output.out());
+            for (int i = 0; i < lines.size(); i++) {
+                var rows = JSON.readTree(lines.get(i));
+                if (i < 3) {
+                    assertEquals(1, rows.size());
+                    assertEquals(21, rows.get(0).get("records").intValue());
+                    assertEquals(0, rows.get(0).get("first_offset").intValue());
+                    assertEquals(20, rows.get(0).get("last_offset").intValue());
+                } else if (i < 5) {
+                    assertEquals(i == 3 ? 20 : 10, rows.size());
+                    for (int n = 0; n < rows.size(); n++) assertEquals(20 - n, rows.get(n).get("_offset").intValue());
+                } else assertEquals("[{\"text\":\"abc;\"}]", lines.get(i));
+            }
+        }
+        JSON.writeValue(dir.resolve("command-lines.json").toFile(), invocations);
+        pty(topic, url, "commands-semicolons");
+    }
+
+    /** §14.1: "The numbers run from 1 with no gap, and a number used twice has one type";
+     * "the value checked as an argument ... when the file is read", "its default at most once";
+     * "a file that breaks any of this is an error naming it." */
+    @Test void malformedUserCommandNamesItsFile() throws Exception {
+        String url = url(topic());
+        for (String body : List.of("SELECT ${2:int}", "SELECT ${1:int}, ${1:string}", "SELECT ${0:int}",
+                "SELECT ${1:int=bad}", "SELECT ${1:int=2}, ${1:int=2}")) {
+            Path file = command("broken", body);
+            var output = userRun("", url, "/broken 1");
+            assertEquals(1, output.status()); assertEquals("", output.out());
+            assertTrue(output.messages().contains(file.toString()), output.messages());
+        }
+    }
+
+    /** §14.1: "A placeholder may give a default ... which makes its argument optional";
+     * the default is checked as an argument of its type when the file is read. */
+    @Test void omittedUserCommandArgumentsUseDefaults() throws Exception {
+        String topic = topic(), url = url(topic);
+        command("default", "-- Defaults\nSELECT n, ${2:int=20} AS amount, ${2:int} AS repeated, "
+                + "${3:string=O'Brien space} AS text FROM ${1:table=" + topic + "};\n");
+        var output = userRun("", "--mode", "json", url, "/default");
+        assertEquals(0, output.status(), output.messages()); assertEquals("", output.messages());
+        assertEquals("[{\"n\":7,\"amount\":20,\"repeated\":20,\"text\":\"O'Brien space\"}]\n", output.out());
+        pty(topic, url, "commands-default-help");
+    }
+
+    /** §14.1: "A placeholder may give a default ... which makes its argument optional";
+     * an explicit argument replaces the default. */
+    @Test void suppliedUserCommandArgumentsOverrideDefaults() throws Exception {
+        String topic = topic(), url = url(topic);
+        command("default", "SELECT n, ${2:int=20} AS amount FROM ${1:table};\n");
+        var output = userRun("", "--mode", "json", url, "/default " + topic + " 3");
+        assertEquals(0, output.status(), output.messages()); assertEquals("", output.messages());
+        assertEquals("[{\"n\":7,\"amount\":3}]\n", output.out());
+    }
+
+    /** §14.1: "only trailing arguments may be optional, so once a number has a default every
+     * higher number has one"; a breach is a file error naming it. */
+    @Test void optionalUserCommandArgumentBeforeRequiredIsRejected() throws Exception {
+        String url = url(topic());
+        Path file = command("broken", "SELECT ${1:int=20}, ${2:int};\n");
+        var output = userRun("", url, "/broken 1 2");
+        assertEquals(1, output.status()); assertEquals("", output.out());
+        assertTrue(output.messages().contains(file.toString()), output.messages());
+    }
+
+    /** §14.1: "A command works wherever a statement does ... as an argument, a whole argument
+     * starting with / is one. Its failure counts as a failed statement for the exit status." */
+    @Test void userCommandsInArgumentsAndStdin() throws Exception {
+        String url = url(topic());
+        command("answer", "-- Answer\nSELECT ${1:int} AS answer;\n");
+        command("many", "SELECT 1; SELECT 2;");
+        for (boolean stdin : List.of(false, true)) {
+            var good = stdin ? userRun("/answer 42\nSELECT 7 AS next;\n", "--mode", "json", url)
+                    : userRun("", "--mode", "json", url, "/answer 42", "SELECT 7 AS next");
+            assertEquals(0, good.status(), good.messages()); assertEquals("", good.messages());
+            assertEquals("[{\"answer\":42}]\n[{\"next\":7}]\n", good.out());
+            for (String bad : List.of("/answer bad", "/missing", "/many")) {
+                var failure = stdin ? userRun(bad + "\nSELECT 999 AS never;\n", url)
+                        : userRun("", url, bad, "SELECT 999 AS never");
+                assertEquals(1, failure.status()); assertEquals("", failure.out());
+                assertTrue(failure.messages().startsWith("ERROR: "), failure.messages());
+            }
+        }
+    }
+
+    /** PLAN §14.1: "A command line is checked at once against one pattern";
+     * "/, / x, //x or /STATS ... is an error at once ... and to type help, never a statement left waiting for ;". */
+    @Test void invalidSlashCommandsFailImmediately() throws Exception {
+        String topic = topic(), url = url(topic);
+        command("stats", "SELECT n FROM ${1:table};\n");
+        for (String invalid : List.of("/", "/ x", "//x", "/STATS")) {
+            String expected = "ERROR: Invalid command \"" + invalid + "\": a command is / followed by its name "
+                    + "(lowercase letters, digits, _ and -). Type help for the list.\n";
+            for (boolean stdin : List.of(false, true)) {
+                var output = stdin ? userRun(invalid + "\nSELECT 999 AS never;\n", url)
+                        : userRun("", url, invalid, "SELECT 999 AS never");
+                assertEquals(1, output.status()); assertEquals("", output.out());
+                assertEquals(expected, output.messages());
+            }
+        }
+        pty(topic, url, "commands-invalid");
+    }
+
+    /** §14.1: "a line starting with / while no statement is open is a command,
+     * except one starting with a /* comment ... no ; needed";
+     * "an unknown /name is an error ending Type help for the list. in a session." */
+    @Test void userCommandsInSession() throws Exception {
+        String topic = topic(), url = url(topic);
+        command("read", "-- Read records\nSELECT n FROM ${1:table};\n");
+        pty(topic, url, "commands-session");
+    }
+
+    /** §14.1: "help ends with the user commands, one line each (name and description)";
+     * "help <name> or help /<name> prints the usage line, a blank line, then the file as written". */
+    @Test void userCommandHelpInSession() throws Exception {
+        String topic = topic(), url = url(topic);
+        command("read", "-- Read records\nSELECT n FROM ${1:table};\n");
+        Files.writeString(dir.resolve(".kafcacheql/commands/UPPER.sql"), "SELECT 1");
+        Files.writeString(dir.resolve(".kafcacheql/commands/ignored.txt"), "SELECT 1");
+        pty(topic, url, "commands-help");
+    }
+
+    /** §14.1: "TAB after a lone / lists the command names with each description beside it". */
+    @Test void userCommandNamesAndDescriptionsComplete() throws Exception {
+        String topic = topic(), url = url(topic);
+        command("read", "-- Read records\nSELECT n FROM ${1:table};\n");
+        command("count", "-- Count records\nSELECT count(*) FROM ${1:table};\n");
+        pty(topic, url, "commands-slash-tab");
+    }
+
+    /** §14.1: "after help it completes command names too". */
+    @Test void userCommandHelpNamesComplete() throws Exception {
+        String topic = topic(), url = url(topic);
+        command("read", "-- Read records\nSELECT n FROM ${1:table};\n");
+        pty(topic, url, "commands-help-tab");
+    }
+
+    /** §14.1: "at a table argument topic names"; a table argument "already quoted, as TAB inserts it,
+     * is taken as the name inside", including a quoted prefix during completion. */
+    @Test void userCommandTableArgumentsComplete() throws Exception {
+        String topic = topic(), url = url(topic);
+        command("read", "-- Read records\nSELECT n FROM ${2:table} LIMIT ${1:int};\n");
+        pty(topic, url, "commands-table-tab");
+    }
+
+    /** PLAN §14.1: "a ; ending the command ... is dropped" and arguments split
+     * "the same way when running and when completing with TAB"; at a table argument TAB offers topics. */
+    @Test void userCommandCompletionAfterTerminator() throws Exception {
+        String topic = topic(), url = url(topic);
+        command("stats", "SELECT n FROM ${1:table};\n");
+        pty(topic, url, "commands-tab-after-terminator");
+    }
+
+    /** PLAN §14.1: commands "end at the end of [their] line" and work in "the session and in standard input";
+     * each pasted physical line follows stdin's statement and command boundaries. */
+    @Test void pastedPhysicalLinesUseTheScriptRules() throws Exception {
+        String topic = topic(), url = url(topic);
+        for (String name : List.of("stats", "tail")) command(name, Files.readString(Path.of("examples/commands/" + name + ".sql")));
+        command("echo", "SELECT ${1:string} AS value;\n");
+        pty(topic, url, "commands-paste-lines");
+    }
+
+    /** PLAN §14.1: "Ctrl-C cancels the running statement ... not the session";
+     * cancellation covers the handoff after accepting a command or SQL, including command loading. */
+    @Test void cancelImmediatelyAfterAcceptingALine() throws Exception {
+        String topic = topic(), url = url(topic);
+        command("slow", "WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM t WHERE n<1000000000) "
+                + "SELECT sum(n) AS total FROM t;\n");
+        pty(topic, url, "commands-immediate-cancel");
+    }
+
+    /** §14.1: "The file is read each time ... a new or changed file works at once, without a restart." */
+    @Test void userCommandFilesReloadInSession() throws Exception {
+        String topic = topic(), url = url(topic);
+        command("read", "-- Read records\nSELECT n FROM ${1:table};\n");
+        pty(topic, url, "commands-reload");
     }
 
     /** §14.1: real terminal, prompt/quit/exit/EOF, errors continue, Ctrl-C cancels, in-memory history. */

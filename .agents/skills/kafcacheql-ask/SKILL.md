@@ -1,6 +1,6 @@
 ---
 name: kafcacheql-ask
-description: "Answer questions about KafCacheQL from this repository's own documentation: what it does, how a query, the cache, SYNC or the command line behave, which settings to use, how to connect to a cluster, and how to write a settings file. Use when someone asks how KafCacheQL works, what a setting does, whether it can do something, why a query returned what it did, or what their settings file should contain. Read-only: it changes no file in the repository."
+description: "Answer questions about KafCacheQL from this repository's own documentation: what it does, how a query, the cache, SYNC, the command line or its user commands (/name shortcuts) behave, which settings to use, how to connect to a cluster, and how to write a settings file. Use when someone asks how KafCacheQL works, what a setting does, whether it can do something, why a query returned what it did, or what their settings file should contain. Read-only: it changes no file in the repository."
 ---
 
 # Answer questions about KafCacheQL
@@ -38,6 +38,9 @@ part goes beyond them.
   details, and what SQL is refused.
 - `docs/cli.md`: the `kafcacheql` command line: statements, the interactive session, output modes, errors,
   exit status, keeping a cache warm with `SYNC`.
+- `docs/commands.md`: user commands, the command line's `/name` SQL shortcuts: the command file, typed
+  and optional placeholders, quoting arguments, help and TAB, where they run, and the examples.
+- `examples/commands/*.sql`: the example user commands (`/tail`, `/last`, `/findkey`, `/errors`, `/stats`).
 - `docs/transforms.md`: dropping and masking fields and headers, masking, Java transforms, settings reference.
 - `docs/tools.md`: DBeaver and DataGrip setup, shared driver settings, refreshing data.
 - `docs/jdbc.md`: using the driver from Java code: connections, statements, cancellation, which JDBC calls
@@ -52,7 +55,7 @@ part goes beyond them.
 Read the supporting text in this session for every claim. Search first, then read whole sections:
 
 ```sh
-rg -n -i 'retention' README.md docs/*.md demo/README.md demo/kafcacheql.properties
+rg -n -i 'retention' README.md docs/*.md demo/README.md demo/kafcacheql.properties examples/commands/*.sql
 rg -n '^#' docs/configuration.md
 ```
 

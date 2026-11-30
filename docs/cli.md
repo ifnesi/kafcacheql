@@ -3,7 +3,7 @@
 The driver's JAR is also a command-line tool. It runs SQL against Kafka from a terminal or a script, using the
 same cache and settings as your SQL editor. It needs only Java 21 or newer.
 
-![Building the driver, starting the web-store demo, then kafcacheql running help, SHOW TABLES, DESCRIBE, SHOW LAG, SYNC, mode line and SELECT](imgs/kafcacheql-cli-demo.gif)
+![Building the driver, starting the web-store demo, then kafcacheql 0.5.0 running help with the user commands, SHOW TABLES, DESCRIBE, SHOW LAG, help stats and /stats, mode line, help tail and /tail](imgs/kafcacheql-cli-demo.gif)
 
 ```sh
 alias kafcacheql='java -jar ~/.kafcacheql/kafcacheql-jdbc.jar'
@@ -119,15 +119,17 @@ Statements end with ';' at the end of a line. Quote names that contain '-' or '.
   SYNC [<pattern>, ...];         Fetch everything new: cached topics, or names with * and ?
   DROP TABLE "<table>";          Remove a topic from the local cache; Kafka is unchanged
 
-  help                           This list (no ';' needed)
+  help [<name>]                  This list, or a user command's usage and SQL
+  /<name> [args]                 Run ~/.kafcacheql/commands/<name>.sql (no ';' needed)
   mode [table|line|json]         Show or change how results print
   quit, exit                     Leave (or Ctrl-D)
   Ctrl-C                         Cancel the running statement
-  TAB                            Complete keywords, topics and modes
+  TAB                            Complete keywords, topics, modes and user commands
   Up and down arrows             Earlier statements
   Ctrl-R                         Search earlier statements
   Ctrl-A, Ctrl-E                 Start, end of the line
 
+User commands: ${n:int|table|string}, optional ${n:type=value}; quote arguments with spaces.
 Docs: https://github.com/ifnesi/kafcacheql/blob/main/docs/cli.md
 ```
 
@@ -143,6 +145,26 @@ Docs: https://github.com/ifnesi/kafcacheql/blob/main/docs/cli.md
   session. The session starts in the mode given with `--mode`.
 - `help`, `mode`, `quit` and `exit` are session commands, not SQL: a script or argument sends them to the
   driver, which refuses them.
+
+## User commands
+
+Save queries you run often as your own commands, then run them by name, with arguments:
+
+```text
+kafcacheql> help tail
+/tail <table> [<int>=20]
+
+-- Last records by partition offset
+SELECT * FROM ${1:table} ORDER BY _offset DESC LIMIT ${2:int=20};
+
+kafcacheql> /tail shop-orders 5
+```
+
+Each command is a SQL file in `~/.kafcacheql/commands/`, with typed placeholders the command line fills in
+safely. Commands work in the session, as arguments (`kafcacheql "$URL" '/stats shop-orders'`) and in scripts,
+need no `;`, and show up in `help` and TAB. The repository has five
+[examples](../examples/commands/) to copy. See [User commands](commands.md) for the file format, arguments
+and how much each command fetches.
 
 ## Output
 

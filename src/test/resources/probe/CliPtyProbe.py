@@ -15,7 +15,8 @@ import termios
 import time
 
 java, tmpdir, jar, url, topic, version, bad_inputs_file, brokers, cache, syncdir, refresh_probe, *mode = sys.argv[1:]
-command = [java, "-Xmx1g", "-Djava.io.tmpdir=" + tmpdir, "-Dkafcacheql.test.completion.refresh.ms=500", "-jar", jar, "--mode", "json", url]
+command = [java, "-Xmx1g", "-Djava.io.tmpdir=" + tmpdir, "-Dkafcacheql.test.completion.refresh.ms=500",
+           '-Duser.home=' + syncdir, "-jar", jar, "--mode", "json", url]
 
 class Session:
     def __init__(self, offline=False, stalled=False):
@@ -23,13 +24,14 @@ class Session:
         if self.pid == 0:
             os.environ['TERM'] = 'xterm'
             if stalled:
-                os.execv(java, command[:4] + ['--enable-native-access=ALL-UNNAMED', '-cp', jar, refresh_probe, url, syncdir])
+                os.execv(java, command[:command.index('-jar')] + ['--enable-native-access=ALL-UNNAMED', '-cp', jar, refresh_probe, url, syncdir])
             os.execv(java, command[:-1] + [url + "&offline=true"] if offline else command)
         fcntl.ioctl(self.fd, termios.TIOCSWINSZ, struct.pack('HHHH', 40, 200, 0, 0))
         self.pending = ''
         try:
             greeting = self.read('kafcacheql> ')
-            shown = '~' + cache[len(os.path.expanduser('~')):] if cache.startswith(os.path.expanduser('~') + os.sep) else cache
+            home = syncdir
+            shown = '~' + cache[len(home):] if cache.startswith(home + os.sep) else cache
             connection = 'offline (cache only)' if offline else 'connected to ' + brokers
             self.banner = f'KafCacheQL {version}, {connection}\nCache: {shown}\nType help for commands, quit to leave.\n'
             assert greeting == self.banner, greeting
@@ -202,6 +204,178 @@ if mode == ['printing']:
     printing()
     sys.exit(0)
 
+# PLAN §14.1 User commands: each mode is one independently run terminal behaviour.
+if mode and mode[0].startswith('commands-'):
+    s = Session()
+    try:
+        if mode == ['commands-session']:
+            s.send('/read ' + topic + '\n')
+            s.read('[{"n":7}]'); s.read('kafcacheql> ')
+            s.send('/unknown\n')
+            output = s.read('kafcacheql> ')
+            assert 'ERROR: ' in output and output.endswith('Type help for the list.\n'), output
+            # A slash within open SQL belongs to SQL (division), not a user command.
+            s.send('SELECT 14\n'); s.read('       ...> ')
+            s.send('/ 2 AS divided;\n'); s.read('[{"divided":7}]'); s.read('kafcacheql> ')
+            s.send('/read ' + topic + '\n'); s.read('[{"n":7}]'); s.read('kafcacheql> ')
+            s.send('quit\n'); s.finish(1)
+        elif mode == ['commands-invalid']:
+            for invalid in ['/', '/ x', '//x', '/STATS']:
+                s.send(invalid + '\n')
+                output = s.read('kafcacheql> ')
+                assert '       ...> ' not in output, output
+                assert output == (invalid + '\nERROR: Invalid command "' + invalid
+                                  + '": a command is / followed by its name (lowercase letters, digits, _ and -). '
+                                  + 'Type help for the list.\n'), output
+                s.send('/stats ' + topic + '\n')
+                s.read('[{"n":7}]'); s.read('kafcacheql> ')
+            s.send('quit\n'); s.finish(1)
+        elif mode == ['commands-shared-split']:
+            for argument, value in [("O'Brien", "O'Brien"), ('a"b', 'a"b'), ("'O''Brien space'", "O'Brien space"),
+                                    ('"big ""customer"""', 'big "customer"')]:
+                s.send('/two ' + argument + ' \t')
+                s.read('"' + topic + '"')
+                s.send('\n')
+                s.read(json.dumps([{'text': value, 'n': 7}], separators=(',', ':')))
+                s.read('kafcacheql> ')
+            # An unclosed quote still denotes the current argument, even after spaces.
+            s.send("/two 'open value \t\t")
+            s.read("/two 'open value ")
+            while s.collect(.2): pass
+            assert topic not in s.pending, s.pending
+            s.pending = ''
+            s.send('\x03'); s.read('kafcacheql> ')
+            # Complete an unfinished quoted table argument; JLine must replace that argument only.
+            s.send("/two O'Brien '" + topic[:-1] + '\t')
+            s.read('"' + topic + '"')
+            s.send('\n'); s.read('[{"text":"O\'Brien","n":7}]'); s.read('kafcacheql> ')
+            s.send('quit\n'); s.finish(0)
+        elif mode == ['commands-unicode-space']:
+            s.send('/two\u2003O\u2003\t')
+            s.read('"' + topic + '"')
+            s.send('\n'); s.read('[{"text":"O","n":7}]'); s.read('kafcacheql> ')
+            s.send('quit\n'); s.finish(0)
+        elif mode == ['commands-malformed-placeholder']:
+            s.send('help broken\n')
+            output = s.read('kafcacheql> ')
+            assert 'ERROR: ' in output and 'broken.sql' in output, output
+            s.send('quit\n'); s.finish(1)
+        elif mode == ['commands-broken-list']:
+            s.send('help\n')
+            output = s.read('kafcacheql> ')
+            listing = output.split('User commands (~/.kafcacheql/commands):\n', 1)[1].splitlines()
+            assert len(listing) == 3, listing
+            assert listing[0] == '  /a       One', listing
+            assert listing[1].startswith('  /broken  ' + os.path.join(syncdir, '.kafcacheql/commands/broken.sql') + ': '), listing
+            assert 'without gaps' in listing[1], listing
+            assert listing[2] == '  /read    Read records', listing
+            assert 'ERROR: ' not in output, output
+            for prefix in ['/', 'help ']:
+                s.send(prefix + '\t\t')
+                completion = s.candidates(['/read' if prefix == '/' else 'read', 'One', 'Read records'])
+                assert 'broken' not in completion, completion
+                s.send('\x03'); s.read('kafcacheql> ')
+            s.send('quit\n'); s.finish(0)
+        elif mode == ['commands-help']:
+            s.send('help\n')
+            output = s.read('kafcacheql> ')
+            assert output.endswith('  /read  Read records\n'), output
+            assert 'UPPER' not in output and 'ignored' not in output, output
+            for name in ['read', '/read']:
+                s.send('help ' + name + '\n')
+                output = s.read('kafcacheql> ')
+                assert output == ('help ' + name + '\n/read <table>\n\n'
+                                  '-- Read records\nSELECT n FROM ${1:table};\n'), output
+            s.send('quit\n'); s.finish(0)
+        elif mode == ['commands-slash-tab']:
+            s.send('/\t\t')
+            listing = s.candidates(['/read', '/count', 'Read records', 'Count records'])
+            assert 'SELECT' not in listing, listing
+            s.send('\x03'); s.read('kafcacheql> ')
+            s.send('quit\n'); s.finish(0)
+        elif mode == ['commands-help-tab']:
+            s.send('help \t\n')
+            output = s.read('kafcacheql> ')
+            assert '/read <table>\n\n-- Read records\nSELECT n FROM ${1:table};\n' in output, output
+            s.send('quit\n'); s.finish(0)
+        elif mode == ['commands-table-tab']:
+            for prefix, suffix in [('', ''), ('"' + topic[:-1], ''), ('"' + topic[:-1], ';')]:
+                s.send('/read 1 ' + prefix + suffix + ('\x02' if suffix else '') + '\t')
+                if not suffix: s.read('"' + topic + '"')
+                s.send('\n'); s.read('[{"n":7}]'); s.read('kafcacheql> ')
+            s.send('quit\n'); s.finish(0)
+        elif mode == ['commands-tab-after-terminator']:
+            for line in ['/stats ;', '/stats ' + topic[:-1] + ';']:
+                # The cursor stays after the terminator, as it does when typing normally.
+                s.send(line + '\t\n')
+                output = s.read('kafcacheql> ')
+                assert output.endswith('[{"n":7}]\n') and 'ERROR:' not in output, output
+            s.send('quit\n'); s.finish(0)
+        elif mode == ['commands-paste-lines']:
+            blocks = ['/stats ' + topic + '\n/tail ' + topic + ' 1',
+                      '/stats ' + topic + ';\n/tail ' + topic + ' 1;',
+                      'SELECT 1 AS value;\n/echo two']
+            for block in blocks:
+                s.send('\x1b[200~' + block + '\x1b[201~\n')
+                output = s.read('kafcacheql> ')
+                assert 'ERROR:' not in output, output
+                if block.startswith('/stats'):
+                    assert '"records":1' in output and '"_offset":0' in output and '"n":7' in output, output
+                else:
+                    assert '[{"value":1}]\n[{"value":"two"}]\n' in output, output
+            s.send('quit\n'); s.finish(0)
+        elif mode == ['commands-immediate-cancel']:
+            query = ('WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM t WHERE n<1000000000) '
+                     + 'SELECT sum(n) AS total FROM t;')
+            for line, echo_end in [('/slow', '/slow\n'), (query, 'FROM t;\n')]:
+                s.send(line + '\n')
+                s.read(echo_end)
+                s.send('\x03')  # No delay: cancellation starts as soon as the accepted line is echoed.
+                output = s.read('kafcacheql> ', timeout=3)
+                assert 'ERROR: Query cancelled.' in output, output
+                s.send('SELECT n AS alive FROM "' + topic + '";\n')
+                s.read('[{"alive":7}]'); s.read('kafcacheql> ')
+            s.send('quit\n'); s.finish(1)
+        elif mode == ['commands-semicolons']:
+            with open(os.path.join(syncdir, 'command-lines.json')) as file:
+                invocations = json.load(file)
+            for i, invocation in enumerate(invocations):
+                s.send(invocation + '\n')
+                output = s.read('kafcacheql> ')
+                # JLine may render the Unicode whitespace differently; the result is the final line.
+                rows = json.loads(output.splitlines()[-1])
+                if i < 3:
+                    assert rows == [{'_partition': 0, 'records': 21, 'first_offset': 0, 'last_offset': 20}], rows
+                elif i < 5:
+                    assert [row['_offset'] for row in rows] == list(range(20, 0 if i == 3 else 10, -1)), rows
+                else:
+                    assert rows == [{'text': 'abc;'}], rows
+            s.send('quit\n'); s.finish(0)
+        elif mode == ['commands-default-help']:
+            s.send('help default\n')
+            output = s.read('kafcacheql> ')
+            assert ('/default [<table>=' + topic + "] [<int>=20] [<string>=O'Brien space]\n\n") in output, output
+            s.send('quit\n'); s.finish(0)
+        elif mode == ['commands-reload']:
+            s.send('/read ' + topic + '\n'); s.read('[{"n":7}]'); s.read('kafcacheql> ')
+            folder = os.path.join(syncdir, '.kafcacheql', 'commands')
+            with open(os.path.join(folder, 'read.sql'), 'w') as file:
+                file.write('-- Changed\nSELECT n + 1 AS changed FROM ${1:table};\n')
+            s.send('/read ' + topic + '\n'); s.read('[{"changed":8}]'); s.read('kafcacheql> ')
+            with open(os.path.join(folder, 'new.sql'), 'w') as file:
+                file.write('-- New command\nSELECT 9 AS added;\n')
+            s.send('/new\n'); s.read('[{"added":9}]'); s.read('kafcacheql> ')
+            s.send('help /read\n')
+            output = s.read('kafcacheql> ')
+            assert '-- Changed\nSELECT n + 1 AS changed FROM ${1:table};\n' in output, output
+            s.send('quit\n'); s.finish(0)
+        else:
+            raise AssertionError(mode)
+        print('PTY checks passed')
+    finally:
+        s.close()
+    sys.exit(0)
+
 s = None
 try:
     s = Session()
@@ -313,21 +487,26 @@ try:
   SYNC [<pattern>, ...];         Fetch everything new: cached topics, or names with * and ?
   DROP TABLE "<table>";          Remove a topic from the local cache; Kafka is unchanged
 
-  help                           This list (no ';' needed)
+  help [<name>]                  This list, or a user command's usage and SQL
+  /<name> [args]                 Run ~/.kafcacheql/commands/<name>.sql (no ';' needed)
   mode [table|line|json]         Show or change how results print
   quit, exit                     Leave (or Ctrl-D)
   Ctrl-C                         Cancel the running statement
-  TAB                            Complete keywords, topics and modes
+  TAB                            Complete keywords, topics, modes and user commands
   Up and down arrows             Earlier statements
   Ctrl-R                         Search earlier statements
   Ctrl-A, Ctrl-E                 Start, end of the line
 
+User commands: ${n:int|table|string}, optional ${n:type=value}; quote arguments with spaces.
 Docs: https://github.com/ifnesi/kafcacheql/blob/main/docs/cli.md
 """
-    for help_command in ['help', 'help;']:
+    # PLAN §14.1: help/mode/quit accept a terminator with spaces before it too.
+    for help_command in ['help', 'help;', 'help ;']:
         s.send(help_command + '\n')
         output = s.read('kafcacheql> ')
         assert output == help_command + '\n' + s.banner + '\n' + help_text, output
+    s.send('mode ;\n')
+    assert s.read('kafcacheql> ') == 'mode ;\nMode: json\n'
     # Every rejected input gets the driver's exact message; only unknown statements add session help.
     with open(bad_inputs_file) as inputs:
         bad_inputs = json.load(inputs)
@@ -364,7 +543,7 @@ Docs: https://github.com/ifnesi/kafcacheql/blob/main/docs/cli.md
     s.send('\x1bOA\n')
     s.read('[{"history":314159}]'); s.read('kafcacheql> ')
     s.send('exit;\n'); s.finish(1)  # A prior statement failed, even though the session continued.
-    for ending in ['quit', 'quit;', 'exit', 'exit;', 'qu\t', '\x04']:
+    for ending in ['quit', 'quit;', 'quit ;', 'exit', 'exit;', 'exit ;', 'qu\t', '\x04']:
         s = Session()
         # A new session has no previous session's history.
         s.send('\x1bOA' + 'SELECT 2718 AS fresh;\n')
