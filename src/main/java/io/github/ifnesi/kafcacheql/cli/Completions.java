@@ -26,7 +26,8 @@ import org.jline.reader.impl.DefaultParser;
 /** Supplies context-specific candidates; JLine does all matching and insertion. */
 final class Completions extends DefaultParser implements Completer, AutoCloseable {
     private static final List<Candidate> STARTERS = List.of("SELECT", "WITH", "SHOW TABLES", "SHOW LAG", "DESCRIBE",
-            "SYNC", "DROP TABLE", "help", "quit", "exit", "mode").stream().map(Candidate::new).toList();
+            "SYNC", "DROP TABLE", "help", "quit", "exit", "mode", "follow").stream().map(Candidate::new).toList();
+    private static final List<Candidate> FOLLOW_STARTERS = List.of("SELECT", "WITH").stream().map(Candidate::new).toList();
     private static final List<Candidate> WORDS = List.of("SELECT", "FROM", "WHERE", "ORDER BY", "GROUP BY",
             "LIMIT", "HAVING", "JOIN", "LEFT JOIN", "ON", "AS", "AND", "OR", "WITH", "UNION ALL",
             "SHOW TABLES", "SHOW LAG", "DESCRIBE", "SYNC", "DROP TABLE", "help", "quit", "exit", "mode")
@@ -95,12 +96,38 @@ final class Completions extends DefaultParser implements Completer, AutoCloseabl
 
     @Override public ParsedLine parse(String line, int cursor, ParseContext context) {
         String prefix = statementPrefix.get();
+        String current = line;
+        int position = cursor;
+        boolean following = false;
+        if (context == ParseContext.COMPLETE) {
+            try {
+                var follow = Follow.parse(prefix + line, true);
+                if (follow != null && prefix.length() + cursor >= follow.start()) {
+                    following = true;
+                    if (follow.start() > prefix.length()) {
+                        int skip = follow.start() - prefix.length();
+                        current = line.substring(skip);
+                        position -= skip;
+                        prefix = "";
+                    } else prefix = prefix.substring(follow.start());
+                }
+            } catch (SQLException invalid) {
+                var parsed = (CompletingParsedLine) super.parse(line, cursor, context);
+                return new CompletionLine(parsed, parsed, topics, false, false, line, cursor);
+            }
+        }
         var parsed = context == ParseContext.COMPLETE && prefix.isEmpty()
-                && Commands.starts(line)
-                ? commandLine(line, cursor) : (CompletingParsedLine) super.parse(line, cursor, context);
-        var statement = prefix.isEmpty() ? parsed : super.parse(prefix + line, prefix.length() + cursor, context);
+                && Commands.starts(current)
+                ? commandLine(current, position) : (CompletingParsedLine) super.parse(current, position, context);
+        var statement = prefix.isEmpty() ? parsed : super.parse(prefix + current, prefix.length() + position, context);
         // Accept-line also parses: command-file access here belongs only to completion.
-        return new CompletionLine(parsed, statement, topics, context == ParseContext.COMPLETE && prefix.isEmpty());
+        return new CompletionLine(parsed, statement, topics, context == ParseContext.COMPLETE && prefix.isEmpty(), following, line, cursor);
+    }
+
+    private List<Candidate> userCommands(boolean slash) throws SQLException {
+        return commands.list().stream().filter(Commands.Listing::valid).map(command -> new Candidate(
+                (slash ? "/" : "") + command.name(), (slash ? "/" : "") + command.name(),
+                null, command.description(), null, null, true)).toList();
     }
 
     private CompletingParsedLine commandLine(String line, int cursor) {
@@ -150,8 +177,9 @@ final class Completions extends DefaultParser implements Completer, AutoCloseabl
         private final List<Candidate> userCommands;
         private final boolean userTable;
 
-        CompletionLine(CompletingParsedLine parsed, ParsedLine statement, Topics names, boolean completing) {
-            super(parsed.line(), parsed.words(), parsed.wordIndex(), parsed.wordCursor(), parsed.cursor(),
+        CompletionLine(CompletingParsedLine parsed, ParsedLine statement, Topics names, boolean completing,
+                       boolean following, String line, int cursor) {
+            super(line, parsed.words(), parsed.wordIndex(), parsed.wordCursor(), cursor,
                     null, parsed.rawWordCursor(), parsed.rawWordLength());
             this.parsed = parsed;
             this.names = names;
@@ -172,12 +200,13 @@ final class Completions extends DefaultParser implements Completer, AutoCloseabl
             boolean commandTable = false;
             if (completing) {
                 try {
-                    if (firstWord && statement.word().startsWith("/")
+                    if (following && firstWord) {
+                        users = new ArrayList<>(FOLLOW_STARTERS);
+                        users.addAll(userCommands(true));
+                    } else if (firstWord && statement.word().startsWith("/")
                             || before.size() == 1 && Ascii.equalsIgnoreCase(before.getFirst(), "help")) {
                         boolean slash = firstWord || statement.word().startsWith("/");
-                        users = commands.list().stream().filter(Commands.Listing::valid).map(command -> new Candidate(
-                                (slash ? "/" : "") + command.name(), (slash ? "/" : "") + command.name(),
-                                null, command.description(), null, null, true)).toList();
+                        users = userCommands(slash);
                     } else if (!before.isEmpty() && Commands.starts(before.getFirst())) {
                         var parameters = commands.read(before.getFirst().substring(1)).parameters();
                         int argument = before.size() - 1;

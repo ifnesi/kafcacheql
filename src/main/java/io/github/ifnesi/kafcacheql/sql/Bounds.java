@@ -9,54 +9,48 @@ import com.google.common.collect.RangeSet;
 import com.google.common.collect.TreeRangeSet;
 import java.math.BigDecimal;
 import java.math.RoundingMode;
+import java.nio.charset.StandardCharsets;
 import java.sql.Connection;
 import java.sql.SQLException;
 import java.util.ArrayList;
-import java.util.Collection;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
+import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
 import java.util.OptionalLong;
 import java.util.Set;
-import java.util.stream.Collectors;
+import java.util.StringJoiner;
 import net.sf.jsqlparser.expression.AnalyticExpression;
 import net.sf.jsqlparser.expression.JsonAggregateFunction;
 import net.sf.jsqlparser.expression.BinaryExpression;
-import net.sf.jsqlparser.expression.CollateExpression;
+import net.sf.jsqlparser.expression.CastExpression;
 import net.sf.jsqlparser.expression.DoubleValue;
 import net.sf.jsqlparser.expression.Expression;
-import net.sf.jsqlparser.expression.ExpressionVisitorAdapter;
 import net.sf.jsqlparser.expression.Function;
+import net.sf.jsqlparser.expression.HexValue;
 import net.sf.jsqlparser.expression.JdbcNamedParameter;
 import net.sf.jsqlparser.expression.JdbcParameter;
-import net.sf.jsqlparser.expression.JsonExpression;
 import net.sf.jsqlparser.expression.LongValue;
-import net.sf.jsqlparser.expression.NotExpression;
 import net.sf.jsqlparser.expression.NullValue;
 import net.sf.jsqlparser.expression.NumericBind;
 import net.sf.jsqlparser.expression.StringValue;
 import net.sf.jsqlparser.expression.UserVariable;
-import net.sf.jsqlparser.expression.operators.arithmetic.Addition;
-import net.sf.jsqlparser.expression.operators.arithmetic.Division;
-import net.sf.jsqlparser.expression.operators.arithmetic.Modulo;
-import net.sf.jsqlparser.expression.operators.arithmetic.Multiplication;
-import net.sf.jsqlparser.expression.operators.arithmetic.Subtraction;
 import net.sf.jsqlparser.expression.operators.conditional.AndExpression;
 import net.sf.jsqlparser.expression.operators.relational.Between;
+import net.sf.jsqlparser.expression.operators.relational.ComparisonOperator;
 import net.sf.jsqlparser.expression.operators.relational.EqualsTo;
 import net.sf.jsqlparser.expression.operators.relational.ExpressionList;
 import net.sf.jsqlparser.expression.operators.relational.GreaterThan;
 import net.sf.jsqlparser.expression.operators.relational.GreaterThanEquals;
 import net.sf.jsqlparser.expression.operators.relational.InExpression;
-import net.sf.jsqlparser.expression.operators.relational.IsBooleanExpression;
-import net.sf.jsqlparser.expression.operators.relational.IsNullExpression;
-import net.sf.jsqlparser.expression.operators.relational.IsUnknownExpression;
 import net.sf.jsqlparser.expression.operators.relational.MinorThan;
 import net.sf.jsqlparser.expression.operators.relational.MinorThanEquals;
 import net.sf.jsqlparser.expression.operators.relational.ParenthesedExpressionList;
 import net.sf.jsqlparser.schema.Column;
 import net.sf.jsqlparser.schema.Table;
+import net.sf.jsqlparser.statement.select.AllColumns;
+import net.sf.jsqlparser.statement.select.AllTableColumns;
 import net.sf.jsqlparser.statement.select.FromItem;
 import net.sf.jsqlparser.statement.select.ParenthesedFromItem;
 import net.sf.jsqlparser.statement.select.ParenthesedSelect;
@@ -74,7 +68,7 @@ public record Bounds(ImmutableRangeSet<Long> partitions, ImmutableRangeSet<Long>
     private enum Op { EQ, LT, LE, GT, GE }
     private static final ImmutableRangeSet<Long> ALL = ImmutableRangeSet.of(Range.all());
 
-    /** Runs at execute time on a reader, with a fresh Query for each execution. Numeric constant operands
+    /** Runs at execute time on a reader, with a fresh Query for each execution. Constant operands
      * are folded into the AST so final filtering uses the same clock/random values as fetch planning.
      * Parameter keys are the original, one-based JDBC positions.
      */
@@ -176,7 +170,7 @@ public record Bounds(ImmutableRangeSet<Long> partitions, ImmutableRangeSet<Long>
                     target = target(comparison.getRightExpression(), sources);
                     op = switch (op) { case EQ -> Op.EQ; case LT -> Op.GT; case LE -> Op.GE; case GT -> Op.LT; case GE -> Op.LE; };
                 }
-                if (target == null || (target.axis() == Axis.PARTITION && op != Op.EQ)) return false;
+                if (target == null) return false;
                 var values = evaluate(List.of(reversed ? comparison.getLeftExpression() : comparison.getRightExpression()));
                 if (values == null) return false;
                 Scalar value = values.getFirst();
@@ -189,9 +183,27 @@ public record Bounds(ImmutableRangeSet<Long> partitions, ImmutableRangeSet<Long>
 
         private List<Scalar> evaluate(List<? extends Expression> operands) throws SQLException {
             var constant = new Constant();
-            for (Expression operand : operands) operand.accept(constant, null);
+            for (Expression operand : operands) {
+                // SQLite ends BETWEEN's upper operand before a following comparison; JSqlParser can
+                // include it (BETWEEN 1 AND 3 = TRUE). Parentheses make such an operand unambiguous.
+                if (operand instanceof ComparisonOperator) return null;
+                operand.accept(constant, null);
+            }
             if (!constant.valid || operands.isEmpty()) return null;
-            String sql = operands.stream().map(Object::toString).collect(Collectors.joining(",", "SELECT ", ""));
+            var columns = new StringJoiner(",");
+            var expressions = new StringJoiner(",", "SELECT ", "");
+            var numeric = new StringJoiner(",", "SELECT ", " FROM operands");
+            for (int i = 0; i < operands.size(); i++) {
+                String column = "v" + i;
+                columns.add(column);
+                expressions.add(operands.get(i).toString());
+                // Metadata columns have INTEGER affinity: numeric text compares as a number, while
+                // other text stays text. SQLite applies that same affinity when deriving the cutoff.
+                numeric.add("CASE WHEN CAST(" + column + " AS NUMERIC)=" + column
+                        + " THEN CAST(" + column + " AS NUMERIC) ELSE " + column + " END");
+            }
+            // Materialization evaluates even a volatile operand once, shared by planning and filtering.
+            String sql = "WITH operands(" + columns + ") AS MATERIALIZED (" + expressions + ") " + numeric;
             try (var statement = sqlite.prepareStatement(sql)) {
                 for (int index : constant.parameters) {
                     if (!parameters.containsKey(index)) throw new SQLException(sentence("Parameter " + index + " is not bound"), "07001");
@@ -206,8 +218,13 @@ public record Bounds(ImmutableRangeSet<Long> partitions, ImmutableRangeSet<Long>
                             case null -> new NullValue();
                             case Integer n -> new LongValue(n.longValue());
                             case Long n -> new LongValue(n);
-                            case Double n when Double.isFinite(n) -> new DoubleValue(n);
-                            default -> operands.get(i);
+                            case Double n -> Double.isFinite(n) ? new DoubleValue(n)
+                                    : new DoubleValue(n > 0 ? "9e999" : "-9e999");
+                            case String text -> text.indexOf('\0') < 0
+                                    ? new StringValue().withValue(text.replace("'", "''"))
+                                    : new CastExpression("CAST", blob(text.getBytes(StandardCharsets.UTF_8)), "TEXT");
+                            case byte[] bytes -> blob(bytes);
+                            default -> throw new SQLException("Unsupported SQLite bound value: " + value.getClass().getName(), "42000");
                         };
                         values.add(new Scalar(value, folded));
                     }
@@ -215,6 +232,10 @@ public record Bounds(ImmutableRangeSet<Long> partitions, ImmutableRangeSet<Long>
                 }
             }
         }
+    }
+
+    private static HexValue blob(byte[] bytes) {
+        return new HexValue("X'" + HexFormat.of().formatHex(bytes) + "'");
     }
 
     private static Expression unwrap(Expression expression) {
@@ -298,7 +319,7 @@ public record Bounds(ImmutableRangeSet<Long> partitions, ImmutableRangeSet<Long>
         return OptionalLong.of(n.getValue());
     }
 
-    private static final class Projection extends ExpressionVisitorAdapter<Void> {
+    private static final class Projection extends Expressions {
         boolean rowLocal = true;
         final List<Function> functions = new ArrayList<>();
         @Override public <S> Void visit(Function function, S context) {
@@ -310,32 +331,16 @@ public record Bounds(ImmutableRangeSet<Long> partitions, ImmutableRangeSet<Long>
         @Override public <S> Void visit(ParenthesedSelect expression, S context) { rowLocal = false; return null; }
     }
 
-    private static final class Constant extends ExpressionVisitorAdapter<Void> {
+    private static final class Constant extends Expressions {
         boolean valid = true;
         final Set<Integer> parameters = new LinkedHashSet<>();
-        // Comparisons/logical operators can group differently in SQLite (notably BETWEEN ... = TRUE).
-        // Fold only scalar arithmetic/functions and literals; leave other operands entirely as written.
-        @Override protected <S> Void visitExpressions(Expression expression, S context, Collection<Expression> children) {
-            if (!(expression instanceof Addition || expression instanceof Subtraction || expression instanceof Multiplication
-                    || expression instanceof Division || expression instanceof Modulo || expression instanceof Function
-                    || expression instanceof ExpressionList<?>)) {
-                valid = false;
-                return null;
-            }
-            return super.visitExpressions(expression, context, children);
-        }
-        @Override protected <S> Void applyExpression(Expression expression, S context) {
-            if (!(expression instanceof LongValue || expression instanceof DoubleValue
-                    || expression instanceof StringValue || expression instanceof NullValue)) valid = false;
-            return null;
-        }
-        @Override public <S> Void visit(NotExpression expression, S context) { valid = false; return null; }
-        @Override public <S> Void visit(IsBooleanExpression expression, S context) { valid = false; return null; }
-        @Override public <S> Void visit(IsNullExpression expression, S context) { valid = false; return null; }
-        @Override public <S> Void visit(IsUnknownExpression expression, S context) { valid = false; return null; }
-        @Override public <S> Void visit(JsonExpression expression, S context) { valid = false; return null; }
-        @Override public <S> Void visit(CollateExpression expression, S context) { valid = false; return null; }
+        // Traverse every operator/function using the library; row references, not an operator whitelist,
+        // decide whether SQLite can evaluate an operand independently of the topic.
         @Override public <S> Void visit(Column column, S context) { valid = false; return null; }
+        @Override public <S> Void visit(AllColumns columns, S context) { valid = false; return null; }
+        @Override public <S> Void visit(AllTableColumns columns, S context) { valid = false; return null; }
+        @Override public <S> Void visit(AnalyticExpression expression, S context) { valid = false; return null; }
+        @Override public <S> Void visit(JsonAggregateFunction expression, S context) { valid = false; return null; }
         @Override public <S> Void visit(Select select, S context) { valid = false; return null; }
         @Override public <S> Void visit(ParenthesedSelect select, S context) { valid = false; return null; }
         @Override public <S> Void visit(JdbcNamedParameter parameter, S context) { valid = false; return null; }

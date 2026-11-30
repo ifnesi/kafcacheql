@@ -1,4 +1,4 @@
-# KafCacheQL
+# <img src="docs/imgs/mascot_blue_jay_128.png" alt="KafCacheQL mascot, a blue jay holding an acorn" width="64" height="64" align="center"> KafCacheQL
 
 [![release](https://img.shields.io/github/v/release/ifnesi/kafcacheql?sort=semver)][latest-release]
 [![Java](https://img.shields.io/badge/Java-21%2B-blue)](pom.xml)
@@ -88,9 +88,16 @@ benchmark; see the [measurements](docs/performance.md)):
 | Offline, without Kafka | 1.09 s | 0 |
 
 From a terminal: build the driver, start the [web-store demo](demo/README.md), then query its topics with the
-[command line](docs/cli.md):
+[command line](docs/cli.md). Give it a settings file that names the brokers, and you're connected:
 
-![Building the driver, starting the demo, its topics in Control Center, then kafcacheql 0.5.0 running help with the user commands, SHOW TABLES, DESCRIBE, SHOW LAG, help stats and /stats, mode line, help tail and /tail](docs/imgs/kafcacheql-cli-demo.gif)
+```sh
+alias kafcacheql='java -jar ~/.kafcacheql/kafcacheql-jdbc.jar'
+kafcacheql ~/.kafcacheql/local.properties
+```
+
+Keep one settings file per cluster and switch by name: `kafcacheql ~/.kafcacheql/cloud.properties`.
+
+![Building the driver, starting the demo, its topics in Control Center, then kafcacheql 0.5.0 running help with the user commands, SHOW TABLES, DESCRIBE, SHOW LAG, help stats and /stats, follow with new orders arriving until Ctrl-C, mode line, help tail and /tail](docs/imgs/kafcacheql-cli-demo.gif)
 
 Queries you run often become [user commands](docs/commands.md): a SQL file in `~/.kafcacheql/commands/` with
 typed placeholders, run by name with arguments, listed by `help` and completed by TAB. Five
@@ -106,7 +113,11 @@ SELECT * FROM ${1:table} ORDER BY _offset DESC LIMIT ${2:int=20};
 kafcacheql> /tail shop-orders 5
 ```
 
-They work from scripts too: `kafcacheql "$URL" '/stats shop-orders'`.
+They work from scripts too: `kafcacheql ~/.kafcacheql/local.properties '/stats shop-orders'`.
+
+To watch new records arrive, like `tail -f`, put `follow` in front of a query or command. It reruns it until
+Ctrl-C and prints only rows it hasn't shown yet: `follow /last shop-orders`, or `follow 5 SELECT ...;` every
+5 seconds. See [Follow new records](docs/cli.md#follow-new-records).
 
 The same `shop-customers` topic in three tools. In Confluent Control Center:
 
@@ -171,10 +182,11 @@ Its cache format is older: close your tools and delete the cache file, by defaul
 ### 3. Add sample data and settings
 
 Create the [customers and orders sample topics](docs/sample-topics.md#customers-and-orders): customer state
-and order history, linked by customer ID. Create `~/.kafcacheql/local.properties` so the driver can find their
-Avro schemas:
+and order history, linked by customer ID. Create `~/.kafcacheql/local.properties` so the driver can find the
+brokers and the topics' Avro schemas:
 
 ```properties
+bootstrap.servers=localhost:9092
 schema.registry.url=http://localhost:8081
 ```
 
@@ -182,7 +194,8 @@ schema.registry.url=http://localhost:8081
 
 In DBeaver, create a **Generic** JDBC driver, add the copied JAR and select `KafCacheQLDriver` with **Find
 Class**. Connect to `localhost:9092` with the settings file above. [Step-by-step DBeaver and DataGrip
-setup](docs/tools.md).
+setup](docs/tools.md). From a terminal, the same file is all the [command line](docs/cli.md) needs:
+`java -jar ~/.kafcacheql/kafcacheql-jdbc.jar ~/.kafcacheql/local.properties`.
 
 Open an SQL editor to group the orders by status and total their amounts:
 
@@ -204,7 +217,8 @@ topics are always read to their full current state. See [what a query reads](doc
 ## Go further
 
 - [SQL reference and examples](docs/sql.md): joins, JSON, offset ranges and tail queries.
-- [Command line](docs/cli.md): run SQL from a terminal or a script, and keep a cache warm with `SYNC`.
+- [Command line](docs/cli.md): run SQL from a terminal or a script, follow new records as they arrive, and
+  keep a cache warm with `SYNC`.
 - [User commands](docs/commands.md): your own `/name` SQL shortcuts, with typed and optional arguments.
 - [Configuration](docs/configuration.md): authentication, windows, parallel fetching, cache limits and offline
   use.

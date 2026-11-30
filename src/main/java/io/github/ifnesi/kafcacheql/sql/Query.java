@@ -13,6 +13,8 @@ import java.util.Set;
 import java.util.concurrent.atomic.AtomicReference;
 import net.sf.jsqlparser.JSQLParserException;
 import net.sf.jsqlparser.expression.JdbcParameter;
+import net.sf.jsqlparser.expression.JsonExpression;
+import net.sf.jsqlparser.expression.operators.relational.LikeExpression;
 import net.sf.jsqlparser.parser.CCJSqlParserTreeConstants;
 import net.sf.jsqlparser.parser.ParseException;
 import net.sf.jsqlparser.parser.Token;
@@ -21,6 +23,7 @@ import net.sf.jsqlparser.parser.CCJSqlParserUtil;
 import net.sf.jsqlparser.schema.Column;
 import net.sf.jsqlparser.schema.Table;
 import net.sf.jsqlparser.statement.select.AllTableColumns;
+import net.sf.jsqlparser.statement.select.Limit;
 import net.sf.jsqlparser.statement.select.ParenthesedSelect;
 import net.sf.jsqlparser.statement.select.PlainSelect;
 import net.sf.jsqlparser.statement.select.Select;
@@ -45,6 +48,20 @@ public record Query(Select select, List<Reference> references, Set<Integer> para
     }
     public record Reference(Table table, ResolvedTable target, PlainSelect select) {}
     @FunctionalInterface public interface Resolver { ResolvedTable resolve(String name) throws SQLException; }
+
+    /** Use the parser's traversal for LIMITs at any depth, including CTEs and expression subqueries. */
+    public static boolean hasLimit(Select select) {
+        var limits = new Walker() {
+            private boolean found;
+            @Override public <S> Void visitLimit(Limit limit, S context) {
+                found |= limit != null;
+                return null;
+            }
+            @Override public <S> Void visit(Table table, S context) { return null; }
+        };
+        select.accept((SelectVisitor<Void>) limits, null);
+        return limits.found;
+    }
 
     public static Query parseAndResolve(String sql, Resolver resolver) throws SQLException {
         if (sql == null) throw new SQLException(sentence("SQL is null"), "42000");
@@ -195,20 +212,31 @@ public record Query(Select select, List<Reference> references, Set<Integer> para
         table.setName(name, false);
     }
 
+    /** The parser's traversal plus the SQLite operand visits shared with bounds extraction. */
+    private static class Walker extends TablesNamesFinder<Void> {
+        private Walker() { init(false); }
+
+        @Override public <S> Void visit(Select select, S context) {
+            return select.accept((SelectVisitor<Void>) this, context);
+        }
+
+        @Override public <S> Void visit(JsonExpression expression, S context) {
+            return Expressions.json(expression, this, context);
+        }
+
+        @Override public <S> Void visit(LikeExpression expression, S context) {
+            return Expressions.like(expression, this, context);
+        }
+    }
+
     /** Reuse the library's traversal, with SQLite's scoped, case-insensitive CTE names. */
-    private static final class Tables extends TablesNamesFinder<Void> {
+    private static final class Tables extends Walker {
         private record Located(Table table, PlainSelect select) {}
         private final List<Located> references = new ArrayList<>();
         private final Set<Integer> parameters = new HashSet<>();
         private Set<String> ctes = Set.of();
         private PlainSelect current;
         private boolean readOnly = true;
-
-        private Tables() { init(false); }
-
-        @Override public <S> Void visit(Select select, S context) {
-            return select.accept((SelectVisitor<Void>) this, context);
-        }
 
         private void scoped(Select select, Runnable visit) {
             Set<String> outer = ctes;
@@ -278,5 +306,6 @@ public record Query(Select select, List<Reference> references, Set<Integer> para
             parameters.add(parameter.getIndex());
             return null;
         }
+
     }
 }

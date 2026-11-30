@@ -24,6 +24,9 @@ import org.apache.kafka.common.record.TimestampType;
 
 /** One topic observation shared by all its SQL references. All output intervals are half-open offsets. */
 public final class WindowPlanner {
+    // Intersect before canonicalizing: > Long.MAX_VALUE has no discrete successor,
+    // and Kafka offsets, timestamps and partition numbers cannot be negative.
+    private static final Range<Long> RECORD_VALUES = Range.closed(0L, Long.MAX_VALUE);
     private final CacheContext.Lease cache;
     private final SyncPlan base;
     private final Execution execution;
@@ -66,8 +69,9 @@ public final class WindowPlanner {
             if (!bounds.partitions().contains((long) number)) continue;
             long end = partition.getValue();
             var wanted = TreeRangeSet.<Long>create();
-            for (var range : bounds.offsets().subRangeSet(Range.atLeast(0L)).asRanges()) {
+            for (var range : bounds.offsets().subRangeSet(RECORD_VALUES).asRanges()) {
                 var discrete = range.canonical(DiscreteDomain.longs());
+                if (discrete.isEmpty()) continue;
                 long limit = discrete.hasUpperBound() ? (cache.config().offline() ? discrete.upperEndpoint() : Math.min(end, discrete.upperEndpoint())) : end;
                 long from = discrete.lowerEndpoint();
                 if (from < limit) wanted.add(Range.closedOpen(from, limit));
@@ -91,8 +95,9 @@ public final class WindowPlanner {
             long end = base.ends().offsets().get(number);
             var wanted = TreeRangeSet.create(partition.getValue());
             var timestamps = TreeRangeSet.<Long>create();
-            for (var range : bounds.timestamps().subRangeSet(Range.closed(Long.MIN_VALUE, Long.MAX_VALUE)).asRanges()) {
+            for (var range : bounds.timestamps().subRangeSet(RECORD_VALUES).asRanges()) {
                 var discrete = range.canonical(DiscreteDomain.longs());
+                if (discrete.isEmpty()) continue;
                 long from = discrete.hasLowerBound() && discrete.lowerEndpoint() > 0
                         ? at(discrete.lowerEndpoint(), number, end, lookup) : 0;
                 long to = discrete.hasUpperBound() && base.topic().timestampType() == TimestampType.LOG_APPEND_TIME

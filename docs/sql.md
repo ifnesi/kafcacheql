@@ -55,6 +55,20 @@ is `"value": null`, and a record without headers has `[]`:
 [{"key": "trace-id", "value": "4bf92f35"}, {"key": "flags", "base64": "AAH/"}, {"key": "empty", "value": ""}]
 ```
 
+It's a list, not an object of names and values, so nothing is lost: a name can repeat, the order is
+kept, and bytes stay distinguishable from text. For a name-to-value object, build it in SQL. A repeated
+name then appears twice in the object, and readers keep only one of them (SQLite's `->>` the first), so use
+this for headers whose names don't repeat:
+
+```sql
+SELECT _offset,
+       (SELECT json_group_object(h.value ->> '$.key', h.value ->> '$.value')
+        FROM json_each(o._headers) AS h) AS headers
+FROM "shipments" AS o;
+```
+
+From the command line, `jq` can do the same; see [JSON output](cli.md#output).
+
 Read one header as text:
 
 ```sql

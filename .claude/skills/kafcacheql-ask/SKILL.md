@@ -38,8 +38,8 @@ part goes beyond them.
 - `docs/sql.md`: tables and columns, what a query reads (windows, bounds, tail queries), cache statements
   (`SHOW TABLES`, `SHOW LAG`, `DESCRIBE`, `DROP TABLE`, `SYNC`, patterns), examples, type and table-name
   details, and what SQL is refused.
-- `docs/cli.md`: the `kafcacheql` command line: statements, the interactive session, output modes, errors,
-  exit status, keeping a cache warm with `SYNC`.
+- `docs/cli.md`: the `kafcacheql` command line: starting it with a JDBC URL or just a settings file, statements, the interactive session, output modes, errors,
+  exit status, following new records with `follow`, keeping a cache warm with `SYNC`.
 - `docs/commands.md`: user commands, the command line's `/name` SQL shortcuts: the command file, typed
   and optional placeholders, quoting arguments, help and TAB, where they run, and the examples.
 - `examples/commands/*.sql`: the example user commands (`/tail`, `/last`, `/findkey`, `/errors`, `/stats`).
@@ -85,8 +85,8 @@ separately, with `config.file=` pointing to the file and no credentials in it.
 
 To check a draft against a real cluster, offer to run the command line with the person's approval, never
 without a yes and never against a cluster the person didn't name. Build the command for their settings, from
-*cli.md* and *configuration.md › Authentication*: the URL's host list may be empty only when the file sets
-`bootstrap.servers`, and settings with a Java transform need the class-path launch in *cli.md*, not
+*cli.md* and *configuration.md › Authentication*: the URL's host list may be empty, or the settings file be
+given in place of the URL, only when the file sets `bootstrap.servers`, and settings with a Java transform need the class-path launch in *cli.md*, not
 `java -jar`. `SHOW TABLES` only shows that the connection and topic listing work. A `SELECT` on a
 schema-backed topic tests decoding and the Schema Registry credentials only for records not cached yet, and,
 without an `_offset` or `_timestamp` condition, can fetch the whole topic despite `LIMIT` (*sql.md › What a

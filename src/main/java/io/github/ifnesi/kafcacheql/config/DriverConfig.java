@@ -300,7 +300,7 @@ public record DriverConfig(
     }
 
     /** {@code ~} and {@code ~/...} start at the user's home directory. */
-    static Path path(String key, String value) throws SQLException {
+    public static Path path(String key, String value) throws SQLException {
         String home = System.getProperty("user.home");
         try {
             if (value.equals("~")) {

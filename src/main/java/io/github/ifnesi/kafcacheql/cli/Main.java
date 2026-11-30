@@ -1,35 +1,51 @@
 package io.github.ifnesi.kafcacheql.cli;
 
 import io.github.ifnesi.kafcacheql.cli.Results.Mode;
+import io.github.ifnesi.kafcacheql.config.DriverConfig;
+import io.github.ifnesi.kafcacheql.config.DriverProperty;
 import io.github.ifnesi.kafcacheql.driver.KafCacheQLDriver;
 import java.io.BufferedReader;
 import java.io.IOException;
+import java.io.IOError;
+import java.io.InterruptedIOException;
 import java.io.InputStreamReader;
+import java.io.StringReader;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.sql.SQLWarning;
+import java.util.ArrayDeque;
 import java.util.EnumMap;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Properties;
+import java.util.Set;
+import java.util.function.BooleanSupplier;
 import java.util.regex.Pattern;
 import org.jline.reader.EndOfFileException;
 import org.jline.reader.LineReader;
 import org.jline.reader.LineReaderBuilder;
 import org.jline.reader.UserInterruptException;
+import org.jline.reader.impl.LineReaderImpl;
+import org.jline.terminal.Attributes;
+import org.jline.terminal.Attributes.ControlChar;
 import org.jline.terminal.Attributes.LocalFlag;
 import org.jline.terminal.Terminal;
 import org.jline.terminal.Terminal.Signal;
 import org.jline.terminal.TerminalBuilder;
+import org.jline.terminal.impl.DeferredTerminal;
 import org.jline.terminal.spi.SystemStream;
 import org.jline.terminal.spi.TerminalProvider;
+import org.jline.utils.NonBlockingReader;
 import org.slf4j.helpers.NOP_FallbackServiceProvider;
 
 /** A plain JDBC client. Loading the driver as a library never loads this entry point. */
 public final class Main {
-    private static final String USAGE = "Usage: java -jar kafcacheql-jdbc.jar [--mode table|line|json] <jdbc-url> [statement ...]\n"
+    private static final String USAGE = "Usage: java -jar kafcacheql-jdbc.jar [--mode table|line|json] <jdbc-url | settings-file> [statement ...]\n"
             + "       java -jar kafcacheql-jdbc.jar --version";
     private static final Pattern SESSION_COMMAND = Pattern.compile("(?i)(help|mode)(?:\\p{javaWhitespace}+(.+))?");
     private static final String HELP = """
@@ -44,6 +60,7 @@ public final class Main {
 
               help [<name>]                  This list, or a user command's usage and SQL
               /<name> [args]                 Run ~/.kafcacheql/commands/<name>.sql (no ';' needed)
+              follow [<seconds>] <statement> Print new rows until Ctrl-C (pause >=0.1s; default 1s)
               mode [table|line|json]         Show or change how results print
               quit, exit                     Leave (or Ctrl-D)
               Ctrl-C                         Cancel the running statement
@@ -62,7 +79,7 @@ public final class Main {
         private volatile boolean cancelled;
 
         synchronized void cancel() throws SQLException {
-            if (closed) return;
+            if (closed || cancelled) return;
             cancelled = true;
             // Interruption bridges preparation and Statement.execute's own cancellation registration.
             owner.interrupt();
@@ -92,6 +109,121 @@ public final class Main {
             closed = true; // A signal that already captured this object must not interrupt the next read.
             statement = null;
             Thread.interrupted();
+        }
+    }
+
+    /** Prepend captured input at the terminal-reader boundary, where JLine reads paste bodies too.
+     * A macro is a key binding queue, not a faithful terminal input stream. */
+    private static final class ReplayReader extends NonBlockingReader {
+        private final NonBlockingReader terminal;
+        private final ArrayDeque<StringReader> prefixes = new ArrayDeque<>();
+
+        ReplayReader(NonBlockingReader terminal) { this.terminal = terminal; }
+
+        void prepend(String text) {
+            if (!text.isEmpty()) prefixes.addFirst(new StringReader(text));
+        }
+
+        @Override protected int read(long timeout, boolean peek) throws IOException {
+            while (!prefixes.isEmpty()) {
+                var prefix = prefixes.getFirst();
+                if (peek) prefix.mark(1);
+                int character = prefix.read();
+                if (character >= 0) {
+                    if (peek) prefix.reset();
+                    return character;
+                }
+                prefixes.removeFirst();
+            }
+            return peek ? terminal.peek(timeout) : terminal.read(timeout);
+        }
+
+        @Override public int readBuffered(char[] chars, int offset, int length, long timeout) throws IOException {
+            if (length == 0) return 0;
+            while (!prefixes.isEmpty()) {
+                int count = prefixes.getFirst().read(chars, offset, length);
+                if (count >= 0) return count;
+                prefixes.removeFirst();
+            }
+            return terminal.readBuffered(chars, offset, length, timeout);
+        }
+    }
+
+    /** JLine's own forwarding terminal keeps every operation on the native terminal except reads. */
+    private static final class InputTerminal extends DeferredTerminal {
+        private final ReplayReader reader;
+        private final Attributes executing;
+        private final BooleanSupplier accepted;
+
+        InputTerminal(Terminal terminal, Attributes executing, BooleanSupplier accepted) {
+            reader = new ReplayReader(terminal.reader());
+            this.executing = executing;
+            this.accepted = accepted;
+            complete(terminal);
+        }
+
+        @Override public NonBlockingReader reader() { return reader; }
+
+        @Override public void setAttributes(Attributes attributes) {
+            // JLine cleans up after callback-finish. Once accepted, execution owns the terminal;
+            // until then JLine must retain the original VINTR for editing and completion menus.
+            super.setAttributes(accepted.getAsBoolean() ? executing : attributes);
+        }
+    }
+
+    /** Read JLine's pushback and terminal queue while execution owns the accepted line. */
+    private static final class ExecutionInput implements AutoCloseable {
+        private final LineReaderImpl reader;
+        private final ReplayReader replay;
+        private final Running active;
+        private final StringBuilder ahead = new StringBuilder();
+        private final Thread listener;
+        private volatile boolean stopping;
+        private IOException failure;
+
+        ExecutionInput(LineReader reader, ReplayReader replay, Running active) {
+            this.reader = (LineReaderImpl) reader;
+            this.replay = replay;
+            this.active = active;
+            listener = Thread.startVirtualThread(this::listen);
+        }
+
+        private void listen() {
+            try {
+                while (!stopping) {
+                    int character = reader.readCharacter(); // Public JLine API; waits for input, no polling here.
+                    if (character < 0) return;
+                    if (character == 3) active.cancel();
+                    else ahead.appendCodePoint(character);
+                }
+            } catch (EndOfFileException end) {
+                // The terminal retains EOF for the next readLine.
+            } catch (IOError error) {
+                if (!stopping || !(error.getCause() instanceof InterruptedIOException)) {
+                    failure = new IOException("Reading terminal input failed.", error);
+                    cancel();
+                }
+            } catch (SQLException error) {
+                failure = new IOException("Cancelling the statement failed.", error);
+            }
+        }
+
+        private void cancel() {
+            try { active.cancel(); }
+            catch (SQLException error) { failure.addSuppressed(error); }
+        }
+
+        @Override public void close() throws IOException {
+            stopping = true;
+            active.close(); // A late signal must not interrupt the join or the next prompt.
+            listener.interrupt();
+            try { listener.join(); }
+            catch (InterruptedException error) {
+                Thread.currentThread().interrupt();
+                throw new InterruptedIOException("Interrupted while returning terminal input to JLine.");
+            }
+            replay.prepend(ahead.toString());
+            if (failure != null) throw failure;
         }
     }
 
@@ -137,42 +269,55 @@ public final class Main {
             System.out.println("KafCacheQL " + KafCacheQLDriver.VERSION);
             return 0;
         }
-        int url = 0;
+        int endpoint = 0;
         Mode mode = Mode.TABLE;
         if (args.length > 0 && args[0].equals("--mode")) {
             try { mode = Mode.parse(args.length > 1 ? args[1] : ""); }
             catch (IllegalArgumentException invalid) { return usageError(invalid.getMessage()); }
-            url = 2;
+            endpoint = 2;
         }
-        if (args.length > url && args[url].startsWith("--")) {
-            return usageError("Unknown option: " + args[url] + ".");
+        if (args.length > endpoint && args[endpoint].startsWith("--")) {
+            return usageError("Unknown option: " + args[endpoint] + ".");
         }
-        if (args.length <= url) {
+        if (args.length <= endpoint) {
             System.err.println(USAGE);
             return 1;
         }
-        if (!args[url].startsWith("jdbc:kafcacheql:")) {
+        if (args[endpoint].startsWith("jdbc:") && !args[endpoint].startsWith("jdbc:kafcacheql:")) {
             System.err.println("ERROR: Not a KafCacheQL URL: it must start with jdbc:kafcacheql:");
             return 1;
         }
-        for (int i = url + 1; i < args.length; i++) {
-            if (args[i].equals("--mode")) return usageError("Put --mode before the URL.");
+        for (int i = endpoint + 1; i < args.length; i++) {
+            if (args[i].equals("--mode")) return usageError("Put --mode before the URL or settings file.");
         }
         var cli = new Main(mode);
-        try (var connection = DriverManager.getConnection(args[url])) {
-            warnings(connection.getWarnings()); connection.clearWarnings();
-            if (args.length > url + 1) {
-                for (int i = url + 1; i < args.length; i++) {
-                    try (var active = new Running()) {
-                        if (!cli.execute(connection, args[i], active)) break;
-                    }
+        try {
+            String jdbcUrl = args[endpoint];
+            var properties = new Properties();
+            if (!jdbcUrl.startsWith("jdbc:")) {
+                String key = DriverProperty.CONFIG_FILE.key();
+                Path file = DriverConfig.path(key, jdbcUrl);
+                if (!Files.isRegularFile(file)) {
+                    return usageError("Expected a JDBC URL (jdbc:...) or an existing regular settings file.");
                 }
-            } else if (interactive()) {
-                cli.interactive(connection);
-            } else {
-                cli.script(connection);
+                properties.setProperty(key, file.toString());
+                jdbcUrl = "jdbc:kafcacheql://";
             }
-            return cli.failed ? 1 : 0;
+            try (var connection = DriverManager.getConnection(jdbcUrl, properties)) {
+                warnings(connection.getWarnings()); connection.clearWarnings();
+                if (args.length > endpoint + 1) {
+                    for (int i = endpoint + 1; i < args.length; i++) {
+                        try (var active = new Running()) {
+                            if (!cli.execute(connection, args[i], active)) break;
+                        }
+                    }
+                } else if (interactive()) {
+                    cli.interactive(connection);
+                } else {
+                    cli.script(connection);
+                }
+                return cli.failed ? 1 : 0;
+            }
         } catch (SQLException | IOException error) {
             cli.error(error);
             return 1;
@@ -186,25 +331,38 @@ public final class Main {
     }
 
     private boolean execute(Connection connection, String sql, Running active) {
+        Follow follow = null;
         try {
-            active.check();
-            if (Commands.starts(sql)) sql = commands.fill(connection, sql);
-            active.check();
-            try (Statement statement = connection.createStatement()) {
-                active.attach(statement);
-                try {
-                    if (statement.execute(sql)) {
-                        try (var rows = statement.getResultSet()) { results.print(rows, mode, session, () -> active.cancelled); }
+            follow = Follow.parse(sql, false);
+            String source = follow == null ? sql : follow.statement();
+            var following = follow == null ? null : new Results.Following();
+            Set<String> seenWarnings = follow == null ? null : new HashSet<>();
+            do {
+                active.check();
+                String query = Commands.starts(source) ? commands.fill(connection, source) : source;
+                boolean limited = follow != null && Follow.query(query);
+                active.check();
+                try (Statement statement = connection.createStatement()) {
+                    active.attach(statement);
+                    try {
+                        if (statement.execute(query)) {
+                            try (var rows = statement.getResultSet()) {
+                                results.print(rows, mode, session, () -> active.cancelled, following);
+                                if (following != null) warnings(following.warning(limited), seenWarnings);
+                            }
+                        }
+                    } finally {
+                        active.detach();
+                        warnings(statement.getWarnings(), seenWarnings); statement.clearWarnings();
+                        warnings(connection.getWarnings(), seenWarnings); connection.clearWarnings();
                     }
-                } finally {
-                    active.detach();
-                    warnings(statement.getWarnings()); statement.clearWarnings();
-                    warnings(connection.getWarnings()); connection.clearWarnings();
                 }
-            }
-            active.check();
-            return true;
-        } catch (SQLException | IOException error) {
+                active.check();
+                if (follow == null) return true;
+                Thread.sleep(follow.pause()); // Thread interruption wakes the wait without polling.
+            } while (true);
+        } catch (SQLException | IOException | InterruptedException error) {
+            if (follow != null && (active.cancelled || error instanceof InterruptedException)) return true;
             failed = true;
             error(active.cancelled ? Running.stopped(error) : error);
             return false;
@@ -228,7 +386,7 @@ public final class Main {
 
     /** One physical-line handler for stdin and every line in an accepted JLine buffer. */
     private boolean line(Connection connection, StringBuilder sql, String line, Running active) throws SQLException {
-        active.check();
+        if (!Follow.starts(sql.isEmpty() ? line : sql)) active.check();
         if (sql.isEmpty()) {
             if (line.isBlank()) return true;
             if (session) {
@@ -250,7 +408,8 @@ public final class Main {
                     return true;
                 }
             }
-            if (Commands.starts(line)) return execute(connection, line, active) || session;
+            var follow = Follow.parse(line, false);
+            if (Commands.starts(follow == null ? line : follow.statement())) return execute(connection, line, active) || session;
         }
         sql.append(line).append('\n');
         if (Commands.end(line) < line.length()) {
@@ -314,7 +473,19 @@ public final class Main {
         try (var completions = new Completions(connection, sql::toString, commands);
              Terminal terminal = TerminalBuilder.builder().system(true).provider("jni").dumb(false).nativeSignals(false).build();
              var signals = new TerminalSignals(terminal, () -> interrupt(terminal))) {
-            LineReader reader = LineReaderBuilder.builder().terminal(terminal)
+            // JLine restores these attributes after readLine. Keep input raw until Terminal.close
+            // restores the original attributes, so typed-ahead Ctrl-C remains readable rather than
+            // flushing other input in the kernel's cooked-mode signal handling.
+            terminal.enterRawMode();
+            var editing = terminal.getAttributes();
+            var executing = new Attributes(editing);
+            // Leave job control with the terminal, but receive Ctrl-C as input so it cannot flush
+            // typed-ahead text or get stranded in JLine's queue. VSUSP retains the terminal's setting.
+            executing.setLocalFlag(LocalFlag.ISIG, true);
+            executing.setLocalFlag(LocalFlag.NOFLSH, true);
+            executing.setControlChar(ControlChar.VINTR, 0);
+            var inputTerminal = new InputTerminal(terminal, executing, () -> running != null);
+            LineReader reader = LineReaderBuilder.builder().terminal(inputTerminal)
                     .parser(completions).completer(completions)
                     .option(LineReader.Option.CASE_INSENSITIVE, true)
                     .option(LineReader.Option.AUTO_LIST, true)
@@ -325,20 +496,18 @@ public final class Main {
             // JLine invokes this after accepting input, before echoing its final newline or returning it.
             reader.getWidgets().put(LineReader.CALLBACK_FINISH, () -> {
                 running = new Running();
-                // Raw editing disables ISIG. Enable it before the acceptance echo, so Ctrl-C
-                // is a signal throughout JLine's cleanup and the handoff to execution.
-                var attributes = terminal.getAttributes();
-                attributes.setLocalFlag(LocalFlag.ISIG, true);
-                terminal.setAttributes(attributes);
+                terminal.setAttributes(executing);
                 return true;
             });
             while (true) {
                 try {
                     String buffer = reader.readLine(sql.isEmpty() ? "kafcacheql> " : "       ...> ");
-                    var lines = buffer.lines().iterator();
-                    while (lines.hasNext()) {
-                        if (!line(connection, sql, lines.next(), running)) return;
-                        if (running.cancelled) { sql.setLength(0); break; }
+                    try (var input = new ExecutionInput(reader, inputTerminal.reader, running)) {
+                        var lines = buffer.lines().iterator();
+                        while (lines.hasNext()) {
+                            if (!line(connection, sql, lines.next(), running)) return;
+                            if (running.cancelled) { sql.setLength(0); break; }
+                        }
                     }
                 } catch (UserInterruptException interrupt) {
                     if (running != null) {
@@ -353,6 +522,7 @@ public final class Main {
                 } catch (EndOfFileException end) {
                     return;
                 } finally {
+                    terminal.setAttributes(editing);
                     if (running != null) running.close();
                     running = null;
                 }
@@ -361,8 +531,12 @@ public final class Main {
     }
 
     private static void warnings(SQLWarning warning) {
+        warnings(warning, null);
+    }
+
+    private static void warnings(SQLWarning warning, Set<String> seen) {
         for (; warning != null; warning = warning.getNextWarning()) {
-            System.err.println("WARN: " + warning.getMessage());
+            if (seen == null || seen.add(warning.getMessage())) System.err.println("WARN: " + warning.getMessage());
         }
     }
 

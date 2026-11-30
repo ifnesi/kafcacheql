@@ -3,7 +3,12 @@
 The driver's JAR is also a command-line tool. It runs SQL against Kafka from a terminal or a script, using the
 same cache and settings as your SQL editor. It needs only Java 21 or newer.
 
-![Building the driver, starting the web-store demo, then kafcacheql 0.5.0 running help with the user commands, SHOW TABLES, DESCRIBE, SHOW LAG, help stats and /stats, mode line, help tail and /tail](imgs/kafcacheql-cli-demo.gif)
+```text
+java -jar kafcacheql-jdbc.jar [--mode table|line|json] <jdbc-url | settings-file> [statement ...]
+java -jar kafcacheql-jdbc.jar --version
+```
+
+![Building the driver, starting the web-store demo, then kafcacheql 0.5.0 running help with the user commands, SHOW TABLES, DESCRIBE, SHOW LAG, help stats and /stats, follow with new orders arriving until Ctrl-C, mode line, help tail and /tail](imgs/kafcacheql-cli-demo.gif)
 
 ```sh
 alias kafcacheql='java -jar ~/.kafcacheql/kafcacheql-jdbc.jar'
@@ -13,6 +18,15 @@ URL='jdbc:kafcacheql://localhost:9092?config.file=~/.kafcacheql/local.properties
 The tool takes the same [JDBC URL](configuration.md#the-url) as your SQL editor. Keep passwords and API keys
 in the settings file, never in the URL or on the command line, where shell history and other users can see
 them.
+
+Or pass the settings file directly:
+
+```sh
+kafcacheql ~/.kafcacheql/local.properties
+```
+
+The file must set `bootstrap.servers`. Change the file argument to switch between settings or clusters;
+paths with spaces need shell quotes. A leading `~/` also works inside quotes.
 
 If your settings use a [Java transform](transforms.md#writing-a-java-transform), its JAR must be on the class
 path. `java -jar` ignores any other class path, so name both JARs and the tool's class instead:
@@ -29,7 +43,8 @@ On Windows, separate the JARs with `;` instead of `:`.
 ## Run statements
 
 The examples use the [customers and orders sample topics](sample-topics.md#customers-and-orders). Each
-argument after the URL is one statement. The tool runs them in order, prints each result and exits:
+argument after the URL or settings file is one statement. The tool runs them in order, prints each result
+and exits:
 
 ```sh
 kafcacheql "$URL" 'SYNC "orders"' 'SELECT status, count(*) AS orders FROM "orders" GROUP BY status'
@@ -121,6 +136,7 @@ Statements end with ';' at the end of a line. Quote names that contain '-' or '.
 
   help [<name>]                  This list, or a user command's usage and SQL
   /<name> [args]                 Run ~/.kafcacheql/commands/<name>.sql (no ';' needed)
+  follow [<seconds>] <statement> Print new rows until Ctrl-C (pause >=0.1s; default 1s)
   mode [table|line|json]         Show or change how results print
   quit, exit                     Leave (or Ctrl-D)
   Ctrl-C                         Cancel the running statement
@@ -166,6 +182,46 @@ need no `;`, and show up in `help` and TAB. The repository has five
 [examples](../examples/commands/) to copy. See [User commands](commands.md) for the file format, arguments
 and how much each command fetches.
 
+## Follow new records
+
+`follow [<seconds>] <statement>` reruns a SELECT, WITH ... SELECT or user command and prints only new
+records, like `tail -f`. The interval is in seconds, decimals allowed (`follow 0.5`), at least 0.1 and 1 by
+default, rounded to the nearest nanosecond: a full pause after the previous run finishes printing, even
+when that run was slow. Runs never overlap. It works in the session, scripts and arguments, with the usual
+SQL or command line endings;
+`FOLLOW` works too. TAB after `follow ` offers SELECT, WITH and your commands.
+
+```text
+kafcacheql> follow /last shop-orders 5
+```
+
+Here `5` means five minutes. `/last` has a time bound and no LIMIT: `follow /last` misses nothing from
+its window.
+
+The result must contain exactly one `_partition` and one `_offset` column. In a join, select these from the
+driving topic, such as `o._partition, o._offset`, rather than `SELECT *`. Follow remembers the highest offset
+shown per partition, for that run only: after Ctrl-C, the next follow starts fresh, its first batch the
+query's current result. Later changes to joined columns reprint nothing; prefer LEFT JOIN, since an inner
+join can miss a record whose partner arrives after newer records have been shown.
+
+Each batch prints oldest first, by `_timestamp` if selected, otherwise `_offset`, with ties by partition
+then offset. For other queries, LIMIT n can miss records when more than n arrive between runs, and
+`ORDER BY _offset DESC` can fill the limit with the busiest partition, hiding the others. Prefer a
+time bound and allow for bursts. An unbounded query scans the whole cache each run. If every returned row
+of a rerun is new and the query has a LIMIT, follow warns once to raise it, since more may have arrived.
+Each distinct driver warning is also printed once per follow.
+
+`table` prints its header once and keeps the first batch's widths; a wider value widens only its own row.
+`line` and `json` print each new row as usual (`json` is one object per line). A run with no new rows
+prints nothing in any mode:
+
+```sh
+kafcacheql --mode json "$URL" 'follow /last shop-orders' | jq .
+```
+
+Ctrl-C stops follow at once, during a query or its wait. In a session it returns the prompt without a
+failure; outside a session it ends the program. A failed query ends follow with an error.
+
 ## Output
 
 Results print as a table by default. Put `--mode` before the URL to choose another layout:
@@ -174,7 +230,7 @@ Results print as a table by default. Put `--mode` before the URL to choose anoth
 |---|---|
 | `table` | Aligned columns under a header row (the default) |
 | `line` | One `name: value` line per column, with a blank line between rows. Easier to read when rows are wide |
-| `json` | A JSON array of objects, one per row |
+| `json` | One compact JSON object per row, on its own line, with no enclosing array |
 
 NULL prints as `NULL` in `table` and `line`.
 
@@ -197,11 +253,26 @@ kafcacheql --mode json "$URL" 'SELECT _offset, _key, _value FROM "customers" LIM
 ```
 
 ```json
-[{"_offset":0,"_key":"c1","_value":{"name":"Ada","country":"UK"}}]
+{"_offset":0,"_key":"c1","_value":{"name":"Ada","country":"UK"}}
 ```
 
 Numbers stay numbers, and `_key`, `_value` and `_headers` are nested JSON, so the output can go straight to
-tools such as `jq`.
+tools such as `jq`. An empty result prints nothing; no blank lines separate JSON results. JSON has no
+infinity, so an infinite number prints as the string `"Infinity"` (or `"-Infinity"`). Two columns with the same
+name, as in `SELECT 1 AS a, 2 AS a`, both appear in the object and most readers keep only one: give them
+distinct aliases.
+
+0.4.x printed an array; `jq -s .` collects the new object lines into one.
+
+`_headers` is a list of `{"key": ..., "value": ...}` objects, because Kafka headers keep their order and can
+repeat a name ([Headers](sql.md#headers)). To read them as one object of names and values, let `jq` turn the
+list into a map; a repeated name keeps its last value, a header stored as `base64` shows `null`, and a record
+without headers gets `{}`:
+
+```sh
+kafcacheql --mode json ~/.kafcacheql/local.properties '/tail shop-customer-notes 3' \
+  | jq '._headers |= ((map({(.key): .value}) | add) // {})'
+```
 
 Results go to standard output. Errors and warnings, such as an expired range or a `DROP TABLE` notice, go to
 standard error with `ERROR:` or `WARN:` in front. The tool prints no log output.

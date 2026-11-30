@@ -11,6 +11,10 @@ Each command is one file in `~/.kafcacheql/commands/`. The command line fills in
 resulting SQL to the driver, exactly as if you had typed it. Nothing else changes: the same cache, settings
 and [query rules](sql.md#what-a-query-reads) apply.
 
+`follow /last <topic>` [follows new records](cli.md#follow-new-records): with its time bound and no `LIMIT`, it
+shows every new record. `follow /tail` can miss records: it orders by offset under a `LIMIT`, so a busy
+partition can fill the limit and hide the others.
+
 ## Get started
 
 The repository has five example commands. Copy them into your home folder:
@@ -23,7 +27,7 @@ cp examples/commands/*.sql ~/.kafcacheql/commands/
 | Command | What it shows |
 |---|---|
 | `/tail <table> [<int>=20]` | The records with the highest offsets, newest first |
-| `/last <table> [<int>=20]` | The latest records by timestamp |
+| `/last <table> [<int>=15]` | Every record from the last 15 minutes (or the given number), newest first |
 | `/findkey <table> <string> [<int>=20]` | Records whose key is the given string (not a number or boolean key) |
 | `/errors <table> [<int>=20]` | Records that failed to decode or transform |
 | `/stats <table>` | Record count and first and last offset per partition |
@@ -111,8 +115,10 @@ comment is still SQL.
 
 ```sh
 kafcacheql "$URL" '/stats shop-orders'
-kafcacheql --mode json "$URL" '/errors shop-orders 100' | jq .
+kafcacheql --mode json "$URL" '/errors shop-orders 100' | jq '._decode_error'
 ```
+
+`json` prints one object per row, so `jq` reads its fields directly.
 
 **In a script** on standard input, a command line works the same way between statements:
 
@@ -140,7 +146,10 @@ A command is ordinary SQL, so it fetches what the same query would ([What a quer
 
 - `/tail` is a [tail query](sql.md#read-the-tail), `ORDER BY _offset DESC LIMIT n` with nothing else in
   `WHERE` and a positive `n`. On a cold cache it fetches only the last `n` records of each partition.
-- `/last`, `/errors` and `/findkey` order by `_timestamp` or filter rows, so they get no tail fetch. Without
+- `/last` has a `_timestamp` condition, `_timestamp >= unixepoch('now') * 1000 - ${2:int=15} * 60000`, and no
+  `LIMIT`, so on a cold cache it fetches only the last 15 minutes (or the minutes you give: `/last shop-orders 60`)
+  and shows every record in them.
+- `/errors` and `/findkey` order by `_timestamp` or filter rows, so they get no tail fetch. Without
   an `_offset` or `_timestamp` condition, the topic's window applies, which by default is everything Kafka
   still holds ([Window details](sql.md#window-details)). `LIMIT` limits the rows shown, not what is fetched.
   On a large topic, warm the cache first with `SYNC`, or add a bound to your own commands.

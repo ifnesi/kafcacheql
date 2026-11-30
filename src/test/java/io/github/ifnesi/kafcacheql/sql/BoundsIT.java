@@ -7,6 +7,7 @@ import io.github.ifnesi.kafcacheql.config.DriverConfig;
 import io.github.ifnesi.kafcacheql.sync.CacheContext;
 import io.github.ifnesi.kafcacheql.sync.Execution;
 import io.github.ifnesi.kafcacheql.testkit.TestStack;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.DriverManager;
@@ -20,11 +21,206 @@ import java.util.Properties;
 import java.util.Random;
 import java.util.concurrent.atomic.AtomicLong;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.function.Executable;
 import org.junit.jupiter.api.io.TempDir;
 import org.sqlite.Function;
 
 class BoundsIT {
     @TempDir Path dir;
+
+    /** PLAN §8.3: "The driver may fetch more than needed, never less. SQLite applies the full WHERE".
+     * Bounds outside the metadata's nonnegative long domain are empty, not overflowing fetch ranges;
+     * literals, numeric text and JDBC parameters have the same cutoffs at both signed-long ends.
+     */
+    @Test void extremeBoundsUseEmptyRangesWithoutOverflow() throws Exception {
+        TestStack.requireUp();
+        record Sample(String operator, long value, long count) {}
+        var samples = List.of(new Sample(">", Long.MAX_VALUE, 0), new Sample(">=", Long.MAX_VALUE, 0),
+                new Sample("=", Long.MAX_VALUE, 0), new Sample("<", Long.MIN_VALUE, 0),
+                new Sample("<=", Long.MIN_VALUE, 0), new Sample("=", Long.MIN_VALUE, 0),
+                new Sample("<", 0, 0), new Sample("<=", Long.MAX_VALUE, 6),
+                new Sample(">=", Long.MIN_VALUE, 6), new Sample(">", Long.MIN_VALUE, 6),
+                new Sample("<", Long.MAX_VALUE, 6));
+        var checks = new ArrayList<Executable>();
+        for (String timestampType : List.of("CreateTime", "LogAppendTime")) {
+            String topic = TestStack.uniqueTopic("extreme-bounds");
+            TestStack.createTopic(topic, 2, Map.of("message.timestamp.type", timestampType));
+            for (int p = 0; p < 2; p++) for (int i = 0; i < 3; i++) {
+                TestStack.send(topic, p, System.currentTimeMillis(), null, TestStack.utf8("value"), null);
+            }
+            for (String column : List.of("_offset", "_timestamp", "_partition")) {
+                for (var sample : samples) for (String form : List.of("literal", "text", "parameter")) {
+                    checks.add(() -> {
+                        String operand = switch (form) {
+                            case "text" -> "'" + sample.value() + "'";
+                            case "parameter" -> "?";
+                            default -> Long.toString(sample.value());
+                        };
+                        String sql = "SELECT count(*) AS n FROM " + StorageDdl.quote(topic)
+                                + " WHERE " + column + " " + sample.operator() + " " + operand;
+                        var properties = new Properties();
+                        properties.setProperty("cache.path", Files.createTempFile(dir, "extreme-", ".db").toString());
+                        properties.setProperty("topics.include", topic);
+                        properties.setProperty("append.default.window", "all");
+                        try (var connection = DriverManager.getConnection("jdbc:kafcacheql://" + TestStack.BOOTSTRAP, properties);
+                             var statement = connection.prepareStatement(sql)) {
+                            if (form.equals("parameter")) statement.setLong(1, sample.value());
+                            try (var rows = statement.executeQuery()) {
+                                assertTrue(rows.next(), sql);
+                                assertEquals(sample.count(), rows.getLong("n"), timestampType + ": " + sql);
+                                assertFalse(rows.next(), sql);
+                            }
+                            try (var inspection = connection.createStatement(); var rows = inspection.executeQuery("SHOW TABLES")) {
+                                assertTrue(rows.next());
+                                assertEquals(topic, rows.getString("table_name"));
+                                assertEquals(sample.count(), rows.getLong("cached_rows"),
+                                        timestampType + ": cold fetch for " + sql);
+                                assertFalse(rows.next());
+                            }
+                        }
+                    });
+                }
+            }
+        }
+        assertAll(checks);
+    }
+
+    /** PLAN §8.3: "The evaluated value replaces the operand in the SQL SQLite runs",
+     * including every SQLite value type and text containing NUL, using SQLite's syntax. */
+    @Test void evaluatedValuesRoundTripThroughSqliteLiterals() throws Exception {
+        TestStack.requireUp();
+        String topic = TestStack.uniqueTopic("literal-bounds");
+        TestStack.createTopic(topic, 3, Map.of());
+        for (int p = 0; p < 3; p++) for (int i = 0; i < 20; i++) {
+            TestStack.send(topic, p, System.currentTimeMillis(), null, TestStack.utf8("value"), null);
+        }
+        var properties = new Properties();
+        properties.setProperty("cache.path", dir.resolve("literals.db").toString());
+        properties.setProperty("append.default.window", "all");
+        record Sample(String operand, long count) {}
+        try (var connection = DriverManager.getConnection("jdbc:kafcacheql://" + TestStack.BOOTSTRAP, properties)) {
+            assertAll(List.of(new Sample("char(120,0,121)", 60), new Sample("char(0)", 60),
+                    new Sample("char(39,0,233)", 60), new Sample("'x''y'", 60),
+                    new Sample("X'780079'", 60), new Sample("NULL", 0),
+                    new Sample("5", 15), new Sample("2147483648", 60), new Sample("5.5", 18),
+                    new Sample("1e999", 60), new Sample("-1e999", 0))
+                    .stream().map(sample -> (Executable) () -> {
+                        try (var statement = connection.createStatement(); var rows = statement.executeQuery(
+                                "SELECT count(*) FROM " + StorageDdl.quote(topic) + " WHERE _offset < " + sample.operand())) {
+                            assertTrue(rows.next());
+                            assertEquals(sample.count(), rows.getLong(1), sample.operand());
+                        }
+                    }));
+        }
+    }
+
+    /** PLAN §8.3: "the evaluated value replaces the operand", so SQLite filters with exactly
+     * the value used to plan the fetch, including volatile numeric and text expressions. */
+    @Test void volatileOperandsAreEvaluatedOnceThroughJdbc() throws Exception {
+        TestStack.requireUp();
+        String topic = TestStack.uniqueTopic("volatile-bounds");
+        TestStack.createTopic(topic, 3, Map.of());
+        for (int p = 0; p < 3; p++) for (int i = 0; i < 20; i++) {
+            TestStack.send(topic, p, System.currentTimeMillis(), null, TestStack.utf8("value"), null);
+        }
+        var properties = new Properties();
+        properties.setProperty("cache.path", dir.resolve("volatile.db").toString());
+        properties.setProperty("append.default.window", "all");
+        var config = DriverConfig.load("jdbc:kafcacheql://" + TestStack.BOOTSTRAP, properties);
+        var calls = new AtomicLong();
+        try (var cache = CacheContext.acquire(config);
+             var connection = DriverManager.getConnection("jdbc:kafcacheql://" + TestStack.BOOTSTRAP, properties)) {
+            cache.read(sqlite -> {
+                Function.create(sqlite, "random", new Function() {
+                    @Override protected void xFunc() throws SQLException { result(calls.getAndIncrement() == 0 ? -1L : 0L); }
+                }, 0);
+                return null;
+            });
+            record Sample(String operand, long count) {}
+            assertAll(List.of(new Sample("CASE WHEN random()<0 THEN 'x''y' ELSE 0 END", 60),
+                    new Sample("abs(random()) * 2", 6),
+                    new Sample("abs(random()) * 2147483648", 60),
+                    new Sample("abs(random()) * 2.5", 9),
+                    new Sample("CAST(abs(random()) * 2 AS TEXT)", 6),
+                    new Sample("NULLIF(random(), -1)", 0),
+                    new Sample("CASE WHEN random()<0 THEN X'1234' ELSE 0 END", 60))
+                    .stream().map(sample -> (Executable) () -> {
+                        calls.set(0);
+                        try (var statement = connection.createStatement(); var rows = statement.executeQuery(
+                                "SELECT count(*) FROM " + StorageDdl.quote(topic) + " WHERE _offset < " + sample.operand())) {
+                            assertTrue(rows.next());
+                            assertEquals(sample.count(), rows.getLong(1), sample.operand());
+                            assertEquals(1, calls.get(), "operand evaluated once: " + sample.operand());
+                        }
+                    }));
+        }
+    }
+
+    /** PLAN §8.3: "The other side of the comparison must be a constant ... an expression without
+     * column references", evaluated with "SELECT <expr>" on SQLite. It bounds the fetch, not just rows.
+     */
+    @Test void columnFreeExpressionsBoundTheColdFetch() throws Exception {
+        TestStack.requireUp();
+        String topic = TestStack.uniqueTopic("constant-bounds");
+        TestStack.createTopic(topic, 2, Map.of("cleanup.policy", "delete"));
+        long now = System.currentTimeMillis();
+        long minute = Duration.ofMinutes(1).toMillis();
+        for (int partition = 0; partition < 2; partition++) {
+            for (int age : List.of(180, 120, 60, 10, 5, 1)) {
+                TestStack.send(topic, partition, now - age * minute,
+                        TestStack.utf8("key"), TestStack.utf8("value"), null);
+            }
+        }
+        record Sample(String predicate, Object parameter, int cached) {
+            Sample(String predicate) { this(predicate, null, 6); }
+            Sample(String predicate, Object parameter) { this(predicate, parameter, 6); }
+        }
+        var samples = List.of(
+                new Sample("_timestamp >= unixepoch('now', '-' || 15 || ' minutes') * 1000"),
+                new Sample("_timestamp >= unixepoch('now', '-' || ? || ' minutes') * 1000", 15),
+                new Sample("_timestamp >= CASE WHEN 15 > 0 THEN unixepoch('now', '-15 minutes') ELSE 0 END * 1000"),
+                new Sample("_timestamp >= CAST(unixepoch('now', '-' || 15 || ' minutes') AS INTEGER) * 1000"),
+                new Sample("_timestamp >= coalesce(abs(unixepoch('now', '-' || 15 || ' minutes')), 0) * 1000"),
+                new Sample("_timestamp >= unixepoch('now', '-15 minutes') * 1000"),
+                new Sample("_timestamp >= unixepoch('now') * 1000 - 15 * 60000"),
+                new Sample("_offset >= CAST('' || 3 AS INTEGER)"),
+                new Sample("_offset >= '' || ?", 3),
+                new Sample("_offset >= length('a' || 'bc')"),
+                new Sample("_offset >= ((1 << 1) | 1)"),
+                new Sample("_offset >= CASE WHEN NOT (1 = 0) AND 2 > 1 THEN CAST('3' AS INTEGER) ELSE 4 END"),
+                new Sample("_offset >= CAST(printf('%d', ?) AS INTEGER)", 3),
+                new Sample("_offset >= CAST('3' AS INTEGER)"),
+                new Sample("_offset >= CAST(trim('3 ', ?) AS INTEGER)", " "),
+                new Sample("_offset >= '[3]' ->> ?", 0),
+                new Sample("_offset >= CASE WHEN 'abc' LIKE 'abc' ESCAPE ? THEN 3 ELSE 4 END", "!"),
+                new Sample("_offset >= CAST(trim('3', _value) AS INTEGER)", null, 12),
+                new Sample("_offset >= '[3,3]' ->> _partition", null, 12),
+                new Sample("_offset >= CASE WHEN _partition = 0 THEN 3 ELSE 3 END", null, 12),
+                new Sample("_offset >= CAST(coalesce(_partition * 0 + 3, 3) AS INTEGER)", null, 12),
+                new Sample("_offset >= CASE WHEN 'abc' LIKE 'abc' ESCAPE _partition THEN 3 ELSE 3 END", null, 12));
+        assertAll(samples.stream().map(sample -> (Executable) () -> {
+            var properties = new Properties();
+            properties.setProperty("cache.path", Files.createTempFile(dir, "constant-", ".db").toString());
+            properties.setProperty("topics.include", topic);
+            properties.setProperty("append.default.window", "all");
+            String sql = "SELECT _partition, _offset FROM " + StorageDdl.quote(topic)
+                    + " WHERE " + sample.predicate() + " ORDER BY _partition, _offset";
+            try (var connection = DriverManager.getConnection("jdbc:kafcacheql://" + TestStack.BOOTSTRAP, properties);
+                 var statement = connection.prepareStatement(sql)) {
+                if (sample.parameter() != null) statement.setObject(1, sample.parameter());
+                var actual = new ArrayList<String>();
+                try (var rows = statement.executeQuery()) {
+                    while (rows.next()) actual.add(rows.getInt(1) + ":" + rows.getLong(2));
+                }
+                assertEquals(List.of("0:3", "0:4", "0:5", "1:3", "1:4", "1:5"), actual, sql);
+                try (var inspection = connection.createStatement(); var rows = inspection.executeQuery("SHOW TABLES")) {
+                    assertTrue(rows.next()); assertEquals(topic, rows.getString("table_name"));
+                    assertEquals(sample.cached(), rows.getLong("cached_rows"), sql);
+                    assertFalse(rows.next());
+                }
+            }
+        }));
+    }
 
     /** PLAN §8.3: "The driver may fetch more than needed, never less. SQLite applies the full WHERE".
      * Original SQL over every generated row is the oracle for the complete pipeline, including folding.
